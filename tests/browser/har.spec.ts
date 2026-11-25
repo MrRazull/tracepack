@@ -28,6 +28,9 @@ test('подключает HAR только явной командой и во�
     await expect.poll(async () => (await read()).some((event) => event.type === 'net' && event.data.kind === 'fetch'), { timeout: 12_000 }).toBe(true);
     await extension.control('stop');
     const entries = await read();
+    expect(entries).toContainEqual(expect.objectContaining({ type: 'net', data: expect.objectContaining({
+      kind: 'debugger', status: 200, response_body_status: 'captured', request_url_exact: true,
+    }) }));
     const api: unknown = JSON.parse(derive(entries).files['api.json']!);
     expect(api).toMatchObject({ har: { log: { version: '1.2', creator: { name: 'Tracepack', version: '0.1.1' }, entries: [expect.objectContaining({
       request: expect.objectContaining({ method: 'GET', headers: [], cookies: [] }),

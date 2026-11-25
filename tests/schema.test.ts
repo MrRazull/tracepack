@@ -145,6 +145,29 @@ describe("Схема Tracepack v1 и проверки конверта", () => {
     expect(isValueRef({ ...validValue, hash: "hmac:short" })).toBe(false);
   });
 
+  it("читает новые уведомления и необязательные метаданные ответа в конверте v1", () => {
+    const trace = readGoldenTrace("spa-api-form.json");
+    const network = trace.find((event) => event.type === "net")!;
+    const click = trace.find((event) => event.type === "click")!;
+    const notification = { ...click, type: "notification", data: {
+      step: click.id, kind: "status", change: "changed", visible: null, text: "Сохранено", future_field: { keep: true },
+    } };
+    const enriched = { ...network, data: { ...network.data, response_body_status: "json_null", request_url_exact: true } };
+    for (const event of [network, enriched, notification]) {
+      expect(schemaAccepts(event)).toBe(true);
+      expect(isTraceEvent(event)).toBe(true);
+    }
+    for (const event of [
+      { ...enriched, data: { ...enriched.data, response_body_status: "?" } },
+      { ...enriched, data: { ...enriched.data, request_url_exact: 1 } },
+      { ...notification, data: { ...notification.data, step: "?" } },
+      { ...notification, data: { ...notification.data, text: "😀".repeat(161) } },
+    ]) {
+      expect(schemaAccepts(event)).toBe(false);
+      expect(isTraceEvent(event)).toBe(false);
+    }
+  });
+
   it("проверяет размер state и суммарное число якорей", () => {
     const state = readGoldenTrace("dashboard-filters.json").find((event) => event.type === "state");
     expect(state).toBeDefined();

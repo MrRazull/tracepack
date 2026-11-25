@@ -28,6 +28,7 @@ const results = await Promise.all([
 
 await mkdir(out, { recursive: true });
 const assets = [
+  [new URL('../node_modules/fflate/LICENSE', import.meta.url), 'LICENSE-fflate.txt'],
   [new URL(`../src/schema/${schema}`, import.meta.url), schema],
   [new URL('../src/extension/manifest.json', import.meta.url), 'manifest.json'],
   [new URL('../src/ui/popup.html', import.meta.url), 'popup.html'],

@@ -20,6 +20,8 @@ export interface WireNetwork {
   duration: number;
   request: WireBody | null;
   response: WireBody | null;
+  responseOutcome?: 'empty' | 'unavailable';
+  requestUrlExact?: boolean;
   losses: string[];
 }
 
@@ -29,12 +31,29 @@ interface BodyShape {
   text: string | null;
   leaves: { path: string; raw: string }[];
   truncated: boolean;
+  status: 'json_null' | 'empty' | 'captured' | 'truncated' | 'unavailable';
 }
 
 const encoder = new TextEncoder();
 const bodyCap = CAPTURE_LIMITS.bodyBytes;
 
 export const isTextBody = (type: string): boolean => /(?:json|x-www-form-urlencoded|^text\/plain\b)/i.test(type);
+
+/** Проверяет, что нормализация и фильтрация сохранили полный HTTP-адрес. */
+export function isExactRequestUrl(input: string, recordedUrl?: string, base?: string): boolean {
+  try {
+    const parsed = new URL(input, base);
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password
+      || parsed.hash || input.includes('#')) return false;
+    const authority = parsed.href.match(/^https?:\/\/([^/?#]*)/i)?.[1] ?? '';
+    if (authority.includes('@')) return false;
+    const normalized = safeUrl(input, base);
+    const complete = parsed.origin + parsed.pathname + parsed.search;
+    return Boolean(normalized) && normalized === complete && (recordedUrl === undefined || normalized === recordedUrl);
+  } catch {
+    return false;
+  }
+}
 
 export function textBody(text: string, type: string): WireBody {
   const truncated = text.length > bodyCap || encoder.encode(text).byteLength > bodyCap;
@@ -68,14 +87,24 @@ export async function streamBody(stream: ReadableStream<Uint8Array> | null, type
 }
 
 function inspectBody(body: WireBody | null): BodyShape {
-  const result: BodyShape = { paths: [], shape: {}, text: null, leaves: [], truncated: body?.truncated === true };
-  if (!body || body.text === null || !isTextBody(body.type)) return result;
+  const result: BodyShape = {
+    paths: [], shape: {}, text: null, leaves: [], truncated: body?.truncated === true, status: 'unavailable',
+  };
+  if (!body) return result;
+  if (body.truncated) {
+    result.status = 'truncated';
+    return result;
+  }
+  if (body.text === null || !isTextBody(body.type)) return result;
+  const observedEmpty = body.text.length === 0;
   let source: unknown = body.text;
   try {
     if (/json/i.test(body.type)) source = JSON.parse(body.text) as unknown;
     else if (/x-www-form-urlencoded/i.test(body.type)) source = Object.fromEntries(new URLSearchParams(body.text));
   } catch {
-    result.truncated = true;
+    // Сохраняем прежний маркер partial и различаем ошибку разбора и усечение в статусе.
+    result.truncated = !observedEmpty;
+    result.status = observedEmpty ? 'empty' : 'unavailable';
     return result;
   }
 
@@ -124,11 +153,13 @@ function inspectBody(body: WireBody | null): BodyShape {
   const stored = typeof clean === 'string' ? clean : JSON.stringify(clean);
   if (encoder.encode(stored).byteLength <= bodyCap) result.text = stored;
   else result.truncated = true;
+  result.status = result.truncated ? 'truncated'
+    : (/json/i.test(body.type) && source === null ? 'json_null' : observedEmpty ? 'empty' : 'captured');
   return result;
 }
 
-function drop(kind: string, ts: number): LocalRecord {
-  return { id: uuidv7(), ts, type: 'dropped', data: { count: 1, kind } };
+function drop(kind: string, ts: number, net?: string): LocalRecord {
+  return { id: uuidv7(), ts, type: 'dropped', data: { count: 1, kind, ...(net ? { net } : {}) } };
 }
 
 export function networkRecords(packet: WireNetwork): LocalRecord[] {
@@ -159,13 +190,19 @@ export function networkRecords(packet: WireNetwork): LocalRecord[] {
     started_at: Math.round(packet.started), req_shape: req.paths, res_shape: res.shape,
     body_ref: reqRef || resRef ? { req: reqRef, res: resRef, cap_kb: bodyCap / 1024 } : null,
     initiator: null, effect: /^(GET|HEAD|OPTIONS)$/.test(packet.method) ? 'read' : 'mutating',
+    response_body_status: packet.response ? res.status
+      : packet.responseOutcome === 'empty' ? (packet.status === null ? 'unavailable' : 'empty')
+        : packet.responseOutcome ?? res.status,
   };
+  if (packet.requestUrlExact === true && isExactRequestUrl(packet.url, url)) data.request_url_exact = true;
   if (reqRef || resRef) data.body_values = {};
   if (sourceValues.length) data.source_values = sourceValues;
   const losses = new Set(packet.losses);
   if (req.truncated) losses.add('net.request_body.partial');
   if (res.truncated) losses.add('net.response_body.partial');
-  return [{ id, ts, type: 'net', data, values }, ...[...losses].map((kind) => drop(kind, ts))];
+  if (packet.request && req.status === 'unavailable' && !req.truncated) losses.add('net.request_body.unavailable');
+  if (packet.response && res.status === 'unavailable' && !res.truncated) losses.add('net.response_body.unavailable');
+  return [{ id, ts, type: 'net', data, values }, ...[...losses].map((kind) => drop(kind, ts, id))];
 }
 
 function wireBody(body: unknown): body is WireBody | null {
@@ -185,6 +222,8 @@ export function isWireNetwork(packet: unknown): packet is WireNetwork {
     && (data.status === null || (typeof data.status === 'number' && Number.isInteger(data.status) && data.status >= 100 && data.status <= 599))
     && typeof data.started === 'number' && Number.isSafeInteger(data.started) && data.started >= 0
     && typeof data.duration === 'number' && Number.isFinite(data.duration) && data.duration >= 0 && data.duration <= 86_400_000
+    && (data.responseOutcome === undefined || data.responseOutcome === 'empty' || data.responseOutcome === 'unavailable')
+    && (data.requestUrlExact === undefined || typeof data.requestUrlExact === 'boolean')
     && wireBody(data.request) && wireBody(data.response)
     && Array.isArray(data.losses) && data.losses.length <= 8
     && data.losses.every((entry) => typeof entry === 'string' && /^net\.[a-z_.]{1,60}$/.test(entry));

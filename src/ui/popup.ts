@@ -171,8 +171,9 @@ async function loadReferences(force = false): Promise<void> {
 async function saveArchive(reference?: string): Promise<void> {
   const sessions = [ui.session.value, ui.compare.value].filter(Boolean);
   const data = reference ? { sessions, reference, disclose: true } : { sessions };
-  const answer = await request<{ id: number; bytes: number }>('export', data);
-  announce('Загрузка начата · ' + answer.bytes.toLocaleString('ru-RU') + ' байт');
+  const answer = await request<{ id: number; bytes: number; format?: 'bundle' | 'journal' }>('export', data);
+  const message = answer.format === 'journal' ? 'Скачивается ZIP с журналом записи' : 'Загрузка начата';
+  announce(message + ' · ' + answer.bytes.toLocaleString('ru-RU') + ' байт');
 }
 
 ui.start.addEventListener('submit', (event) => {

@@ -17,6 +17,7 @@ import {
   type DropBag,
 } from './shared.js';
 import { diffState, takeStateSnapshot, type StateSnapshot } from './state.js';
+import { startNotificationCapture } from './notifications.js';
 
 const STATE_SETTLE_MS = 180;
 const STATE_IDLE_TIMEOUT_MS = 1000;
@@ -158,6 +159,13 @@ export function startDomCapture(options: DomCaptureOptions): () => void {
   const pendingStates = new Set<PendingState>();
   const inputStates = new WeakMap<Element, PendingState>();
   const cleanup: Array<() => void> = [];
+  const notifications = startNotificationCapture(doc, options);
+
+  const emitActionRecord = (type: string, data: JsonObject, values?: LocalValue[]): string => {
+    const id = emitRecord(options, type, data, values);
+    notifications.setStep(id);
+    return id;
+  };
 
   const emitDropped = (count: number, kind: string): void => {
     if (count <= 0) return;
@@ -238,7 +246,10 @@ export function startDomCapture(options: DomCaptureOptions): () => void {
     const listener: EventListener = (event) => {
       const started = performance.now();
       try {
-        if (active) handler(event);
+        if (active) {
+          notifications.beforeAction();
+          handler(event);
+        }
       } catch {
         emitDropped(1, 'capture.handler-error');
       } finally {
@@ -259,7 +270,7 @@ export function startDomCapture(options: DomCaptureOptions): () => void {
     const before = snapshotBefore(target, dropped);
     const data: JsonObject = { button: (event as MouseEvent).button, detail: (event as MouseEvent).detail };
     if (target) data.element = fingerprints.read(target, dropped);
-    const id = emitRecord(options, 'click', data, undefined);
+    const id = emitActionRecord('click', data, undefined);
     dropped.flush();
     scheduleState(id, target, before);
   });
@@ -318,7 +329,7 @@ export function startDomCapture(options: DomCaptureOptions): () => void {
     }
     const before = cached?.before ?? inputBaseline(target, dropped);
     if (target) data.element = fingerprints.read(target, dropped);
-    const id = emitRecord(options, 'input', data, values);
+    const id = emitActionRecord('input', data, values);
     dropped.flush();
     scheduleState(id, target, before, true);
   });
@@ -343,7 +354,7 @@ export function startDomCapture(options: DomCaptureOptions): () => void {
       if (select.selectedOptions.length > selected.length) dropped.add('select.truncated', select.selectedOptions.length - selected.length);
     }
     data.element = fingerprints.read(target, dropped);
-    const id = emitRecord(options, 'select', data, values);
+    const id = emitActionRecord('select', data, values);
     dropped.flush();
     scheduleState(id, target, before);
   });
@@ -361,7 +372,7 @@ export function startDomCapture(options: DomCaptureOptions): () => void {
       dropped.add('privacy.password');
     }
     data.element = fingerprints.read(target, dropped);
-    emitRecord(options, 'select', data, values);
+    emitActionRecord('select', data, values);
     dropped.flush();
   });
 
@@ -388,7 +399,7 @@ export function startDomCapture(options: DomCaptureOptions): () => void {
     };
     if (privacy?.password) data.privacy = { password: true };
     if (target) data.element = fingerprints.read(target, dropped);
-    const id = emitRecord(options, 'key', data, undefined);
+    const id = emitActionRecord('key', data, undefined);
     dropped.flush();
     if (before) scheduleState(id, target, before);
   });
@@ -407,7 +418,7 @@ export function startDomCapture(options: DomCaptureOptions): () => void {
     };
     if (url.length > 384) dropped.add('metadata.truncated');
     if (target) data.element = fingerprints.read(target, dropped);
-    const id = emitRecord(options, 'submit', data, undefined);
+    const id = emitActionRecord('submit', data, undefined);
     dropped.flush();
     scheduleState(id, target, before);
   });
@@ -445,7 +456,7 @@ export function startDomCapture(options: DomCaptureOptions): () => void {
     const data: JsonObject = { value: null };
     if (privacy?.password) data.privacy = { password: true };
     if (target) data.element = fingerprints.read(target, dropped);
-    const id = emitRecord(options, type, data, values);
+    const id = emitActionRecord(type, data, values);
     dropped.flush();
     scheduleState(id, target, before);
   }
@@ -466,7 +477,7 @@ export function startDomCapture(options: DomCaptureOptions): () => void {
       values.push(makeLocalValue({ raw: compositionEvent.data, path: ['data'], origin: shortOrigin('typed'), context: privacy.context }, dropped));
     }
     if (target) data.element = fingerprints.read(target, dropped);
-    const id = emitRecord(options, 'composition', data, values);
+    const id = emitActionRecord('composition', data, values);
     dropped.flush();
     scheduleState(id, target, before);
   };
@@ -481,7 +492,7 @@ export function startDomCapture(options: DomCaptureOptions): () => void {
     const data: JsonObject = { files: [], element: prior?.fingerprint ?? fingerprints.read(element, dropped) };
     const values = addFileValues(files.slice(0, 20), data, dropped, element);
     if (files.length > 20) dropped.add('upload.truncated', files.length - 20);
-    const id = emitRecord(options, 'upload', data, values);
+    const id = emitActionRecord('upload', data, values);
     dropped.flush();
     scheduleState(id, element, before);
   };
@@ -502,7 +513,7 @@ export function startDomCapture(options: DomCaptureOptions): () => void {
     const types = transfer ? Array.from(transfer.types).slice(0, 12).map((type) => safeMetadataText(type, 48, dropped)).filter((type): type is string => Boolean(type)) : [];
     const data: JsonObject = { phase: 'start', transfer_types: types };
     data.element = fingerprints.read(target, dropped);
-    const id = emitRecord(options, 'drag.drop', data, undefined);
+    const id = emitActionRecord('drag.drop', data, undefined);
     dropped.flush();
     scheduleState(id, target, before);
   });
@@ -517,7 +528,7 @@ export function startDomCapture(options: DomCaptureOptions): () => void {
     const data: JsonObject = { phase: 'drop', transfer_types: types };
     const fingerprint = fingerprints.read(target, dropped);
     data.element = fingerprint;
-    const id = emitRecord(options, 'drag.drop', data, undefined);
+    const id = emitActionRecord('drag.drop', data, undefined);
     dropped.flush();
     scheduleState(id, target, before);
     const files = fileList(transfer?.files ?? null);
@@ -528,6 +539,7 @@ export function startDomCapture(options: DomCaptureOptions): () => void {
     if (!active) return;
     active = false;
     for (const remove of cleanup) remove();
+    notifications.stop();
     fingerprints.close();
     let skipped = 0;
     for (const pending of pendingStates) {

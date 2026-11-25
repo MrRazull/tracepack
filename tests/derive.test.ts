@@ -1,10 +1,11 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { derive } from '../src/derive/bundle.js';
+import { derive, deriveDownload } from '../src/derive/bundle.js';
 import { byteSize } from '../src/derive/json.js';
 import { CAPTURE_LIMITS } from '../src/core/budget.js';
 import { createUuidV7 } from '../src/core/ids.js';
-import type { TraceEvent } from '../src/schema/events.js';
+import type { JsonObject, TraceEvent } from '../src/schema/events.js';
+import { readZip } from './fixtures/zip.js';
 
 function trace(name: string): TraceEvent[] {
   return JSON.parse(readFileSync(new URL('./fixtures/traces/' + name + '.json', import.meta.url), 'utf8')) as TraceEvent[];
@@ -27,7 +28,7 @@ describe('Детерминированный бандл', () => {
     const click = log.find((item) => item.type === 'click')!;
     const extension = { key: ['значение', { count: 4 }], next: true };
     const enriched = { ...click, new_envelope: extension, data: { ...click.data, new_data: extension } };
-    for (const rules of [1, 2, 3, 4] as const) {
+    for (const rules of [1, 2, 3, 4, 5, 6] as const) {
       const steps: unknown = JSON.parse(derive([enriched], rules).files['steps.json']!);
       expect(steps).toMatchObject({ evidence: [enriched] });
     }
@@ -107,12 +108,145 @@ describe('Детерминированный бандл', () => {
     expect(result).toContain('[redacted]');
   });
 
-  it('укладывает 100 шагов в бюджет и отклоняет превышение', () => {
+  it('укладывает 100 шагов и сохраняет большой бандл с ZIP-сжатием', () => {
     const click = trace('clipboard-tabs').find((event) => event.type === 'click')!;
     const log = Array.from({ length: 100 }, (_, seq) => ({ ...click, seq, id: nextId() }));
     const contents = Object.values(derive(log).files);
     expect(contents.reduce((sum, file) => sum + byteSize(file), 0)).toBeLessThanOrEqual(CAPTURE_LIMITS.bundleBytesPer100Steps);
     const over = { ...click, data: { ...click.data, extra: 'x'.repeat(CAPTURE_LIMITS.bundleBytesPer100Steps) } };
-    expect(() => derive([over])).toThrow(/превышает/);
+    expect(() => derive([over], 4)).toThrow(/превышает/);
+    const bundle = derive([over]);
+    expect(bundle.archive!.byteLength).toBeLessThanOrEqual(CAPTURE_LIMITS.bundleBytesPer100Steps);
+    expect(bundle.archive).toEqual(derive([over]).archive);
+    expect(readZip(Buffer.from(bundle.archive!)).get('steps.json')?.toString()).toBe(bundle.files['steps.json']);
+  });
+
+  it('при превышении бюджета ZIP сохраняет весь отредактированный журнал', () => {
+    const click = trace('clipboard-tabs').find((event) => event.type === 'click')!;
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    let seed = 123456;
+    const extra = Array.from({ length: 440_000 }, () => {
+      seed ^= seed << 13;
+      seed ^= seed >>> 17;
+      seed ^= seed << 5;
+      return alphabet[seed & 63];
+    }).join('');
+    const marker = 'fixture-cookie-never-export';
+    const event = { ...click, data: { ...click.data, extra, cookie: marker } };
+    expect(() => derive([event])).toThrow(/превышает/);
+    const recovery = deriveDownload([event]);
+    expect(recovery.format).toBe('journal');
+    const journal = readZip(Buffer.from(recovery.archive)).get('events.ndjson')!.toString();
+    expect(JSON.parse(journal.trim())).toMatchObject({ id: event.id, data: { extra } });
+    expect(journal).not.toContain(marker);
+  });
+});
+
+describe('Сводка результата изменяющего шага', () => {
+  const scenario = trace('spa-api-form');
+  const sourceAction = scenario.find((event) => event.type === 'click')!;
+  const action = { ...sourceAction, ts: 100, data: { ...sourceAction.data, effect: 'mutating' } };
+  const sourceNetwork = scenario.find((event) => event.type === 'net')!;
+  const url = 'https://tracepack.test/api/items/23';
+  const network = (ts: number, changes: JsonObject = {}): TraceEvent => ({
+    ...action, id: nextId(), type: 'net', ts,
+    data: { ...sourceNetwork.data, method: 'PUT', url, status: 200, dur_ms: 20, started_at: ts - 20,
+      initiator: { event: action.id, window_ms: 1200 }, response_body_status: 'json_null', request_url_exact: true, ...changes },
+  });
+  const notice = (text: string, ts = 200): TraceEvent => ({
+    ...action, id: nextId(), type: 'notification', ts,
+    data: { step: action.id, kind: 'alert', change: 'appeared', visible: true, text },
+  });
+  const sequenced = (...events: TraceEvent[]): TraceEvent[] => [action, ...events].map((event, seq) => ({ ...event, seq }));
+
+  it('различает наблюдение, несобранное тело, пустой ответ и старую запись', () => {
+    const write = network(150);
+    const notification = notice('Изменение сохранено');
+    const sourceState = scenario.find((event) => event.type === 'state')!;
+    const state = { ...action, id: sourceState.id, ts: 180, type: 'state',
+      data: { ...sourceState.data, step: action.id, appeared: [], disappeared: [], changed: [], truncated: true } };
+    const events = sequenced(notification, state, write);
+    const bundle = derive(events);
+    const checks = [{ state: state.id, step: action.id }];
+    expect(fileJson(events, 'verify.json')).toMatchObject({ checks, outcomes: [{
+      step: action.id, status: 'evidence_observed',
+      responses: [{ event: write.id, status: 200, body_status: 'json_null', correlation: 'timing' }],
+      notifications: [{ event: notification.id, response: write.id, visible: true, text: notification.data.text }],
+      states: [{ event: state.id, truncated: true, changed: false }], gaps: ['state_truncated'],
+    }] });
+    expect(JSON.parse(derive(events, 5).files['verify.json']!)).toEqual({ checks });
+    expect(derive([...events].reverse()).archive).toEqual(bundle.archive);
+    const withStatus = (response_body_status: string): TraceEvent => ({ ...write, data: { ...write.data, response_body_status } });
+    expect(fileJson(sequenced(withStatus('empty'), notification), 'verify.json')).toMatchObject({
+      outcomes: [{ status: 'evidence_observed', responses: [{ body_status: 'empty' }] }],
+    });
+    expect(fileJson(sequenced(withStatus('unavailable'), notification), 'verify.json')).toMatchObject({
+      outcomes: [{ status: 'insufficient_data', responses: [{ body_status: 'unavailable' }], gaps: ['body_unavailable'] }],
+    });
+    const { response_body_status: _recordedStatus, ...legacyData } = write.data;
+    expect(fileJson(sequenced({ ...write, data: legacyData }, notification), 'verify.json')).toMatchObject({
+      outcomes: [{ status: 'insufficient_data', responses: [{ body_status: 'unknown' }], gaps: ['body_unknown'] }],
+    });
+    expect(fileJson(sequenced(write), 'verify.json')).toMatchObject({
+      outcomes: [{ status: 'insufficient_data', gaps: ['no_corroborating_observation'] }],
+    });
+  });
+
+  it('оставляет неоднозначные, устаревшие и скрытые уведомления без подтверждающего наблюдения', () => {
+    const write = network(160);
+    const other = network(140, { url: url + '/comment' });
+    const fresh = notice('Сохранено');
+    const hidden = { ...fresh, data: { ...fresh.data, visible: false } };
+    const stale = notice('Прежнее уведомление', 90);
+    const early = notice('Запрос отправлен', 145);
+    const elsewhere = { ...notice('Другая страница'), nav: nextId() };
+    const sensitive = notice('Bearer fakeTracepackToken12345');
+    const ambiguous = fileJson(sequenced(write, other, fresh), 'verify.json');
+    expect(ambiguous).toMatchObject({ outcomes: [{ status: 'insufficient_data', notifications: [{ response: null }] }] });
+    const clipped = { ...fresh, data: { ...fresh.data, text_truncated: true } };
+    expect(fileJson(sequenced(write, clipped), 'verify.json')).toMatchObject({ outcomes: [{
+      status: 'insufficient_data', gaps: ['notification_text_truncated', 'no_corroborating_observation'],
+    }] });
+    const events = sequenced(write, hidden, stale, early, elsewhere, sensitive);
+    expect(fileJson(events, 'verify.json')).toMatchObject({ outcomes: [{ status: 'insufficient_data',
+      notifications: [{ event: hidden.id, visible: false }, { event: early.id, response: null }, { event: sensitive.id, text: null }],
+    }] });
+    expect(Object.values(derive(events).files).join('\n')).not.toContain('fakeTracepackToken');
+  });
+
+  it('связывает повторное чтение только с точной завершившейся записью по этому URL', () => {
+    const write = network(150);
+    const get = network(500, { method: 'GET', initiator: null, effect: 'read', response_body_status: 'captured' });
+    const simultaneous = { ...get, id: nextId(), ts: 155, data: { ...get.data, started_at: 135 } };
+    const redacted = { ...get, id: nextId(), data: { ...get.data, request_url_exact: false } };
+    const elsewhere = { ...get, id: nextId(), nav: nextId() };
+    const earlier = network(390, { initiator: null, request_url_exact: false });
+    expect(fileJson(sequenced(get, write, simultaneous, redacted, elsewhere), 'verify.json')).toMatchObject({
+      outcomes: [{ status: 'evidence_observed', rereads: [
+        { event: get.id, response: write.id, method: 'GET', status: 200, body_status: 'captured', correlation: 'same_request_url' },
+      ] }],
+    });
+    expect(fileJson(sequenced(write, earlier, get), 'verify.json')).toMatchObject({
+      outcomes: [{ status: 'insufficient_data', rereads: [] }],
+    });
+  });
+
+  it('сохраняет причину потери и диагностические запросы по идентификаторам', () => {
+    const write = network(150, { response_body_status: 'truncated' });
+    const timing = network(140, { url: 'https://tracepack.test/api/rum/timing' });
+    const metric = network(190, { url: 'https://mc.yandex.ru/watch/123' });
+    const gap = { count: 1, kind: 'net.response_body.truncated' };
+    const loss = { ...write, id: nextId(), type: 'dropped', dropped: gap, data: { ...gap, net: write.id } };
+    const events = sequenced(timing, write, notice('Сохранено'), metric, loss);
+    expect(fileJson(events, 'verify.json')).toMatchObject({
+      outcomes: [{ status: 'insufficient_data', responses: [{ event: write.id }], losses: [{ event: loss.id, ...gap }], gaps: ['body_truncated'] }],
+      diagnostics: { excluded_network: [{ event: timing.id, reason: 'timing' }, { event: metric.id, reason: 'telemetry' }] },
+    });
+    expect(fileJson(events, 'api.json')).toMatchObject({ requests: expect.arrayContaining([
+      expect.objectContaining({ observations: [timing.id] }), expect.objectContaining({ observations: [metric.id] }),
+    ]) });
+    const diagnosticsOnly = sequenced(timing, metric);
+    diagnosticsOnly[0] = { ...action, seq: 0, data: { ...action.data, effect: 'unknown' } };
+    expect(fileJson(diagnosticsOnly, 'verify.json')).toMatchObject({ outcomes: [] });
   });
 });

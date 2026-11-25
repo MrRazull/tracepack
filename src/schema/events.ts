@@ -33,6 +33,7 @@ export const knownEventTypes = [
   "dialog",
   "net",
   "state",
+  "notification",
   "annotate",
   "effect.confirm",
   "dropped",
@@ -106,8 +107,19 @@ export interface StateData extends JsonObject {
   truncated: boolean;
 }
 
+export interface NotificationData extends JsonObject {
+  step: string;
+  kind: "alert" | "status" | "live";
+  change: "appeared" | "changed";
+  visible: boolean | null;
+  text: string | null;
+  text_truncated?: boolean;
+}
+
 export type NetworkKind = "fetch" | "xhr" | "debugger";
 export type NetworkEffect = "read" | "mutating" | "unknown";
+const responseBodyStatuses = ["json_null", "empty", "captured", "truncated", "unavailable"] as const;
+export type ResponseBodyStatus = (typeof responseBodyStatuses)[number];
 
 export interface NetworkBodyRef extends JsonObject {
   req: string | null;
@@ -131,6 +143,8 @@ export interface NetworkData extends JsonObject {
   body_ref: NetworkBodyRef | null;
   initiator: NetworkInitiator | null;
   effect: NetworkEffect;
+  response_body_status?: ResponseBodyStatus;
+  request_url_exact?: boolean;
 }
 
 export interface BeforeInputData extends JsonObject {
@@ -179,6 +193,7 @@ export interface EventDataByType {
   key: KeyEventData;
   navigate: NavigationData;
   state: StateData;
+  notification: NotificationData;
   net: NetworkData;
   "tab.link": TabLinkData;
   "clipboard.copy": JsonObject & { value: ValueRef };
@@ -427,6 +442,19 @@ export function isStateData(value: unknown): value is StateData {
   return true;
 }
 
+export function isNotificationData(value: unknown): value is NotificationData {
+  return isJsonObject(value) && isUuidV7(value.step) &&
+    (value.kind === "alert" || value.kind === "status" || value.kind === "live") &&
+    (value.change === "appeared" || value.change === "changed") &&
+    (value.visible === null || typeof value.visible === "boolean") &&
+    (!own(value, "text_truncated") || typeof value.text_truncated === "boolean") &&
+    (value.text === null || (isNonEmptyString(value.text) && value.text.length <= 320 && [...value.text].length <= 160));
+}
+
+export function isResponseBodyStatus(value: unknown): value is ResponseBodyStatus {
+  return responseBodyStatuses.some((status) => status === value);
+}
+
 function isBodyRef(value: unknown): boolean {
   return isJsonObject(value) &&
     own(value, "req") && (value.req === null || (typeof value.req === "string" && /^(?:vault|blob):.+/.test(value.req))) &&
@@ -451,6 +479,8 @@ export function isNetworkData(value: unknown): value is NetworkData {
     own(value, "res_shape") && isJsonObject(value.res_shape) &&
     own(value, "body_ref") && (value.body_ref === null || isBodyRef(value.body_ref)) &&
     own(value, "initiator") && (value.initiator === null || isInitiator(value.initiator)) &&
+    (!own(value, "response_body_status") || isResponseBodyStatus(value.response_body_status)) &&
+    (!own(value, "request_url_exact") || typeof value.request_url_exact === "boolean") &&
     own(value, "effect") && typeof value.effect === "string" && ["read", "mutating", "unknown"].includes(value.effect);
 }
 
@@ -475,6 +505,7 @@ function isKnownData(type: string, data: UnknownRecord, dropped: unknown): boole
   if (["clipboard.copy", "clipboard.cut", "clipboard.paste", "key"].includes(type) &&
     own(data, "element") && !isElementFingerprint(data.element)) return false;
   if (type === "state" && !isStateData(data)) return false;
+  if (type === "notification" && !isNotificationData(data)) return false;
   if (type === "net" && !isNetworkData(data)) return false;
   if (type === "key" && (!own(data, "key") || !isNonEmptyString(data.key) || !own(data, "code") || typeof data.code !== "string")) return false;
   if (type === "input") {

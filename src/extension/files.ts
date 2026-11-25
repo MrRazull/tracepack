@@ -2,7 +2,7 @@ import { CAPTURE_LIMITS } from '../core/budget.js';
 import { uuidv7 } from '../core/ids.js';
 import { allowsCapture } from '../capture/privacy.js';
 import type { ControlMessage } from '../capture/protocol.js';
-import { derive } from '../derive/bundle.js';
+import { deriveDownload } from '../derive/bundle.js';
 import { byteSize, stableJson } from '../derive/json.js';
 import { toBase64, zipFiles } from '../export/zip.js';
 import { isUuidV7, isValueRef } from '../schema/events.js';
@@ -48,11 +48,11 @@ export async function discloseOptions(session: string): Promise<unknown> {
     class: value.class, len: value.len, path, type: event.type })).slice(0, 200);
 }
 
-export async function downloadBundle(message: ControlMessage): Promise<{ id: number; bytes: number }> {
+export async function downloadBundle(message: ControlMessage): Promise<{ id: number; bytes: number; format: 'bundle' | 'journal' }> {
   const selected = message.sessions;
   if (!Array.isArray(selected) || selected.length < 1 || selected.length > 2 || !selected.every(isUuidV7)
     || new Set(selected).size !== selected.length) throw new Error('Выберите одну или две завершённые попытки.');
-  const archive = await serial(async () => {
+  const { archive, format } = await serial(async () => {
     const { log, vault } = await core();
     const events = (await Promise.all((selected as string[]).map((session) => readEntries(session, 5_000_000)))).flat();
     for (const session of selected as string[]) {
@@ -80,13 +80,15 @@ export async function downloadBundle(message: ControlMessage): Promise<{ id: num
       events.push({ ...grant, seq: receipt.seq });
       disclosure = stableJson({ reference, event: event.id, path, raw });
     }
-    const bundle = derive(events);
-    return zipFiles(disclosure === null ? bundle.files : { ...bundle.files, 'disclosure.json': disclosure });
+    const download = deriveDownload(events);
+    return { format: download.format, archive: disclosure === null ? download.archive
+      : zipFiles({ ...download.files, 'disclosure.json': disclosure }, true) };
   });
   const suffix = (selected[0] as string).slice(-12);
+  const name = format === 'journal' ? 'tracepack-journal-' : 'tracepack-';
   const id = await chrome.downloads.download({ url: 'data:application/zip;base64,' + toBase64(archive),
-    filename: 'tracepack-' + suffix + '.zip', saveAs: message.saveAs !== false, conflictAction: 'uniquify' });
-  return { id, bytes: archive.byteLength };
+    filename: name + suffix + '.zip', saveAs: message.saveAs !== false, conflictAction: 'uniquify' });
+  return { id, bytes: archive.byteLength, format };
 }
 
 export async function screenshot(): Promise<void> {

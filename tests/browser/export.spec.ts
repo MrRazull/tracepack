@@ -1,11 +1,12 @@
+import { randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { isAbsolute, relative } from 'node:path';
 import { expect, test } from '@playwright/test';
 import { loadTracepack } from '../fixtures/browser/extension.js';
 import type { ExtensionFixture } from '../fixtures/browser/extension.js';
 import { startFixtureServer } from '../fixtures/browser/server.js';
-import { readStoreZip } from '../fixtures/zip.js';
-import type { TraceEvent } from '../../src/schema/events.js';
+import { readZip } from '../fixtures/zip.js';
+import type { EventDraft, TraceEvent } from '../../src/schema/events.js';
 
 async function downloaded(extension: ExtensionFixture, id: number, downloadRoot: string): Promise<Map<string, Buffer>> {
   const locate = () => extension.page.evaluate(async (itemId) => {
@@ -17,7 +18,7 @@ async function downloaded(extension: ExtensionFixture, id: number, downloadRoot:
   expect(item.data).toBe(true);
   const location = relative(downloadRoot, item.filename);
   if (!location || location.startsWith('..') || isAbsolute(location)) throw new Error('Загрузка оказалась вне профиля фикстуры.');
-  return readStoreZip(await readFile(item.filename));
+  return readZip(await readFile(item.filename));
 }
 
 test('скачивает ZIP, раскрывает выбранное значение с аудитом и удаляет raw', async ({}, info) => {
@@ -134,4 +135,62 @@ test('отмечает переход на запрещённый домен и 
     expect(events.some((event) => ['input', 'click', 'key', 'net'].includes(event.type))).toBe(false);
     expect(JSON.stringify(events)).not.toContain('bank.tracepack.invalid');
   } finally { await extension.context.close(); await site.close(); }
+});
+
+const legacyCookie = 'synthetic-cookie-not-for-export';
+
+async function seedLargeAttempt(extension: ExtensionFixture, total: number, extra: string): Promise<{ session: string; ids: string[] }> {
+  const fixture = JSON.parse(await readFile(new URL('../fixtures/traces/clipboard-tabs.json', import.meta.url), 'utf8')) as TraceEvent[];
+  const { seq: _seq, ...template } = fixture.find((event) => event.type === 'click')!;
+  template.data.cookie = legacyCookie;
+  return extension.page.evaluate(async (payload) => {
+    const { template, total, extra } = JSON.parse(payload) as { template: EventDraft; total: number; extra: string };
+    const { openTracepackCore, uuidv7 } = await import(chrome.runtime.getURL('core.js')) as typeof import('../../src/core/index.js');
+    const core = await openTracepackCore();
+    const session = uuidv7();
+    const common = { ...template, session, process: uuidv7(), ts: Date.now() };
+    const actions = Array.from({ length: total }, (_, index) => ({ ...common, id: uuidv7(),
+      ts: common.ts + index + 1, data: { ...common.data, extra, index } }));
+    const start = { ...common, id: uuidv7(), type: 'session.start', data: { goal: 'Объём записи' } };
+    const stop = { ...common, id: uuidv7(), type: 'session.stop', ts: common.ts + total + 1, data: {} };
+    try { await core.log.append([start, ...actions, stop].map((event) => ({ event }))); }
+    finally { core.close(); }
+    return { session, ids: actions.map(({ id }) => id) };
+  }, JSON.stringify({ template, total, extra }));
+}
+
+test('выгружает большую попытку одним ZIP без потери шагов', async ({}, info) => {
+  const extension = await loadTracepack(info);
+  try {
+    const { session, ids } = await seedLargeAttempt(extension, 60, 'fixture retained observation | '.repeat(230));
+    const result = await extension.control<{ id: number; bytes: number; format: string }>('export', { sessions: [session], saveAs: false });
+    const archive = await downloaded(extension, result.id, info.outputPath('downloads'));
+    const file = archive.get('steps.json')!;
+    const parsed = JSON.parse(file.toString()) as { steps: { id: string }[]; evidence: TraceEvent[] };
+    expect(file.byteLength).toBeGreaterThan(300_000);
+    expect(result.bytes).toBeLessThanOrEqual(300_000);
+    expect(result.format).toBe('bundle');
+    expect(parsed.steps.map((step) => step.id)).toEqual(ids);
+    expect(parsed.evidence.filter((event) => event.type === 'click').map((event) => event.id)).toEqual(ids);
+    const evidence = JSON.stringify({ steps: parsed.steps.length, uncompressedSteps: file.byteLength, archive: result.bytes });
+    await info.attach('large-attempt.json', { body: Buffer.from(evidence), contentType: 'application/json' });
+    if (process.env.TRACEPACK_AUDIT) console.log(evidence);
+  } finally { await extension.context.close(); }
+});
+
+test('скачивает журнал, когда сжатый бандл превышает бюджет', async ({}, info) => {
+  const extension = await loadTracepack(info);
+  try {
+    const extra = randomBytes(350_000).toString('base64');
+    const { session, ids } = await seedLargeAttempt(extension, 1, extra);
+    const { id, format, bytes } = await extension.control<{ id: number; format: string; bytes: number }>('export', { sessions: [session], saveAs: false });
+    const archive = await downloaded(extension, id, info.outputPath('downloads'));
+    const journal = archive.get('events.ndjson')!.toString();
+    const events = journal.trimEnd().split('\n').map((line) => JSON.parse(line) as TraceEvent);
+    expect(format).toBe('journal');
+    expect(events.map(({ type }) => type)).toEqual(['session.start', 'click', 'session.stop']);
+    expect(events[1]).toMatchObject({ id: ids[0], data: { extra } });
+    expect(journal).not.toContain(legacyCookie);
+    if (process.env.TRACEPACK_AUDIT) console.log(JSON.stringify({ format, events: events.length, bytes }));
+  } finally { await extension.context.close(); }
 });

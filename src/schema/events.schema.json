@@ -209,6 +209,19 @@
       },
       "additionalProperties": { "$ref": "#/$defs/jsonValue" }
     },
+    "notificationData": {
+      "type": "object",
+      "required": ["step", "kind", "change", "visible", "text"],
+      "properties": {
+        "step": { "$ref": "#/$defs/uuidV7" },
+        "kind": { "enum": ["alert", "status", "live"] },
+        "change": { "enum": ["appeared", "changed"] },
+        "visible": { "type": ["boolean", "null"] },
+        "text_truncated": { "type": "boolean" },
+        "text": { "anyOf": [{ "type": "null" }, { "type": "string", "minLength": 1, "maxLength": 160 }] }
+      },
+      "additionalProperties": { "$ref": "#/$defs/jsonValue" }
+    },
     "initiator": {
       "type": "object",
       "required": ["event", "window_ms"],
@@ -231,6 +244,8 @@
         "res_shape": { "type": "object", "additionalProperties": { "$ref": "#/$defs/jsonValue" } },
         "body_ref": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/bodyRef" }] },
         "initiator": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/initiator" }] },
+        "response_body_status": { "enum": ["json_null", "empty", "captured", "truncated", "unavailable"] },
+        "request_url_exact": { "type": "boolean" },
         "effect": { "enum": ["read", "mutating", "unknown"] }
       },
       "additionalProperties": { "$ref": "#/$defs/jsonValue" }
@@ -290,6 +305,10 @@
               {
                 "if": { "properties": { "type": { "const": "state" } }, "required": ["type"] },
                 "then": { "properties": { "data": { "$ref": "#/$defs/stateData" } } }
+              },
+              {
+                "if": { "properties": { "type": { "const": "notification" } }, "required": ["type"] },
+                "then": { "properties": { "data": { "$ref": "#/$defs/notificationData" } } }
               },
               {
                 "if": { "properties": { "type": { "const": "net" } }, "required": ["type"] },

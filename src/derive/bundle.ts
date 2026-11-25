@@ -1,14 +1,16 @@
 import { sha1Fingerprint } from '../capture/dom/fingerprint.js';
 import { CAPTURE_LIMITS } from '../core/budget.js';
+import { zipFiles } from '../export/zip.js';
 import { isElementFingerprint, isTraceEvent, isValueRef } from '../schema/events.js';
 import type { JsonObject, JsonValue, TraceEvent, ValueRef } from '../schema/events.js';
 import { byteSize, jsonObject, stableJson } from './json.js';
 import { redactEvent } from './redact.js';
 import { repairSchema } from './repair.js';
 import { debuggerHar } from './har.js';
+import { excludedNetwork, verifyOutcomes } from './outcomes.js';
 
-export const RULES_VERSION = 4;
-export type RulesVersion = 1 | 2 | 3 | 4;
+export const RULES_VERSION = 6;
+export type RulesVersion = 1 | 2 | 3 | 4 | 5 | 6;
 
 interface Step extends JsonObject {
   id: string;
@@ -50,6 +52,16 @@ interface ApiEntry extends JsonObject {
 export interface TraceBundle {
   readonly files: Readonly<Record<string, string>>;
   readonly manifest: JsonObject;
+  readonly archive?: Uint8Array<ArrayBuffer>;
+}
+
+class BundleBudgetError extends RangeError {
+  constructor(limit: number) { super('Бандл превышает ' + limit + ' байт.'); }
+}
+
+function exportAudit(files: Record<string, string>, events: readonly TraceEvent[]): void {
+  const audit = events.filter((event) => event.type.startsWith('export.'));
+  if (audit.length) files['export.log'] = audit.map((event) => stableJson({ event: event.id, ts: event.ts, type: event.type, data: event.data })).join('\n') + '\n';
 }
 
 const labels: Readonly<Record<string, string>> = {
@@ -184,7 +196,8 @@ function variations(steps: readonly Step[], events: ReadonlyMap<string, TraceEve
     && new Set(examples.map((item) => item.hash)).size > 1).map((examples) => ({ field: examples[0]!.field!, examples }));
 }
 
-function groupApi(events: readonly TraceEvent[], aliases: ReadonlyMap<string, Step>, confirms: ReadonlyMap<string, string[]>): ApiEntry[] {
+function groupApi(events: readonly TraceEvent[], aliases: ReadonlyMap<string, Step>, confirms: ReadonlyMap<string, string[]>,
+  excluded?: ReadonlyMap<string, string>): ApiEntry[] {
   const grouped = new Map<string, ApiEntry>();
   for (const event of events) {
     if (event.type !== 'net') continue;
@@ -194,8 +207,8 @@ function groupApi(events: readonly TraceEvent[], aliases: ReadonlyMap<string, St
     item.observations.push(event.id);
     const trigger = jsonObject(event.data.initiator)?.event;
     const step = typeof trigger === 'string' ? aliases.get(trigger) : undefined;
-    if (step) {
-      if (!item.steps.includes(step.id)) item.steps.push(step.id);
+    if (step && !item.steps.includes(step.id)) item.steps.push(step.id);
+    if (step && !excluded?.has(event.id)) {
       if (effect === 'mutating') step.effect = 'mutating';
       const activated = typeof step.triggered_by === 'string' ? aliases.get(step.triggered_by) : undefined;
       for (const confirmation of confirms.get(event.id) ?? []) {
@@ -259,7 +272,9 @@ function recipe(steps: readonly Step[], byId: ReadonlyMap<string, TraceEvent>, s
 }
 
 export function derive(log: readonly TraceEvent[], rulesVersion: RulesVersion = RULES_VERSION): TraceBundle {
-  if (rulesVersion !== 1 && rulesVersion !== 2 && rulesVersion !== 3 && rulesVersion !== 4) throw new RangeError('Неизвестная версия правил Tracepack.');
+  if (rulesVersion !== 1 && rulesVersion !== 2 && rulesVersion !== 3 && rulesVersion !== 4 && rulesVersion !== 5 && rulesVersion !== 6) {
+    throw new RangeError('Неизвестная версия правил Tracepack.');
+  }
   const allEvents = ordered(log);
   const events = allEvents.filter((event) => !['scroll', 'mousemove', 'pointermove'].includes(event.type));
   const byId = new Map(events.map((event) => [event.id, event]));
@@ -268,8 +283,9 @@ export function derive(log: readonly TraceEvent[], rulesVersion: RulesVersion = 
   const aliases = new Map(steps.flatMap((step) => step.observations.map((event) => [event, step] as const)));
   const values = extractValues(events);
   const starts = events.filter((event) => event.type === 'session.start');
-  const api = groupApi(events, aliases, confirms);
-  if (rulesVersion >= 4) markObservedEnter(steps, byId, api, events);
+  const excluded = rulesVersion >= 6 ? excludedNetwork(events) : undefined;
+  const api = groupApi(events, aliases, confirms, excluded);
+  if (rulesVersion >= 4) markObservedEnter(steps, byId, excluded ? api.filter((item) => !excluded.has(item.id)) : api, events);
   const checks: JsonObject[] = [];
   const links: JsonObject[] = [];
   const dropped = new Map<string, number>();
@@ -302,20 +318,45 @@ export function derive(log: readonly TraceEvent[], rulesVersion: RulesVersion = 
   if (rulesVersion >= 2) manifest.consumers = ['script', 'agent', 'hybrid', 'sop'];
   // Версия создателя HAR закреплена за версией правил экспорта.
   const har = debuggerHar(events, rulesVersion >= 4 ? '0.1.1' : '0.1.0');
+  const verification = excluded ? verifyOutcomes(events, steps, aliases, byId, excluded) : {};
   const files: Record<string, string> = {
     'manifest.json': stableJson(manifest),
     'recipe.md': recipe(steps, byId, starts),
     'steps.json': stableJson({ steps, tab_links: links, evidence: events }),
     'api.json': stableJson({ requests: api, ...(har ? { har } : {}) }),
     'values.json': stableJson({ values, variables: variations(steps, byId, values) }),
-    'verify.json': stableJson({ checks }),
+    'verify.json': stableJson({ checks, ...verification }),
     'repair.schema.json': stableJson(repairSchema),
   };
-  const audit = events.filter((event) => event.type.startsWith('export.'));
-  if (audit.length) files['export.log'] = audit.map((event) => stableJson({ event: event.id, ts: event.ts, type: event.type, data: event.data })).join('\n') + '\n';
+  exportAudit(files, events);
   const limit = CAPTURE_LIMITS.bundleBytesPer100Steps * Math.max(1, Math.ceil(steps.length / 100));
-  if (Object.values(files).reduce((sum, file) => sum + byteSize(file), 0) > limit) {
-    throw new RangeError('Бандл превышает ' + limit + ' байт. Выберите отдельную попытку или меньший диапазон шагов.');
+  const size = Object.values(files).reduce((sum, file) => sum + byteSize(file), 0);
+  if (rulesVersion < 5) {
+    if (size > limit) throw new BundleBudgetError(limit);
+    return Object.freeze({ files: Object.freeze(files), manifest });
   }
-  return Object.freeze({ files: Object.freeze(files), manifest });
+  let archive = zipFiles(files, size > limit);
+  if (size <= limit && archive.byteLength > limit) archive = zipFiles(files, true);
+  if (archive.byteLength > limit) throw new BundleBudgetError(limit);
+  return Object.freeze({ files: Object.freeze(files), manifest, archive });
+}
+
+export function deriveDownload(log: readonly TraceEvent[]): {
+  files: Readonly<Record<string, string>>; archive: Uint8Array<ArrayBuffer>; format: 'bundle' | 'journal';
+} {
+  try {
+    const { files, archive } = derive(log);
+    return { files, archive: archive ?? zipFiles(files), format: 'bundle' };
+  } catch (error) {
+    if (!(error instanceof BundleBudgetError)) throw error;
+  }
+  const events = ordered(log);
+  const files: Record<string, string> = {
+    'journal.manifest.json': stableJson({ format: 'tracepack-journal', schema: 1, rules_version: RULES_VERSION,
+      reason: 'bundle_budget', events: events.length }),
+    'events.ndjson': events.map((event) => stableJson(event)).join('\n') + '\n',
+    'README.md': '# Журнал Tracepack\n\nОбычный бандл превысил бюджет. В `events.ndjson` сохранены события выбранных попыток в порядке журнала.\n',
+  };
+  exportAudit(files, events);
+  return { files, archive: zipFiles(files, true), format: 'journal' };
 }

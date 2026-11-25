@@ -1,3 +1,5 @@
+import { deflateSync } from 'fflate';
+
 const maxBytes = 16_000_000;
 const encoder = new TextEncoder();
 const crcTable = Uint32Array.from({ length: 256 }, (_, initial) => {
@@ -12,13 +14,16 @@ function checksum(bytes: Uint8Array): number {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-export function zipFiles(files: Readonly<Record<string, string | Uint8Array>>): Uint8Array<ArrayBuffer> {
+export function zipFiles(files: Readonly<Record<string, string | Uint8Array>>, compress = false): Uint8Array<ArrayBuffer> {
   const entries = Object.keys(files).sort().map((path) => {
     if (path.length > 240 || !/^[a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)*$/.test(path)
       || path.split('/').some((part) => part === '.' || part === '..')) throw new RangeError('Некорректное имя файла бандла.');
     const source = files[path]!;
-    const data = typeof source === 'string' ? encoder.encode(source) : source;
-    return { name: encoder.encode(path), data, crc: checksum(data), offset: 0 };
+    const raw = typeof source === 'string' ? encoder.encode(source) : source;
+    const deflated = compress ? deflateSync(raw, { level: 6 }) : raw;
+    const useDeflate = deflated.length < raw.length;
+    return { name: encoder.encode(path), data: useDeflate ? deflated : raw, method: useDeflate ? 8 : 0,
+      rawLength: raw.length, crc: checksum(raw), offset: 0 };
   });
   if (entries.length > 65535) throw new RangeError('В бандле слишком много файлов.');
   const length = entries.reduce((sum, entry) => sum + 76 + entry.name.length * 2 + entry.data.length, 22);
@@ -32,10 +37,11 @@ export function zipFiles(files: Readonly<Record<string, string | Uint8Array>>): 
     view.setUint32(position, 0x04034b50, true);
     view.setUint16(position + 4, 20, true);
     view.setUint16(position + 6, 0x800, true);
+    view.setUint16(position + 8, entry.method, true);
     view.setUint16(position + 12, 0x21, true);
     view.setUint32(position + 14, entry.crc, true);
     view.setUint32(position + 18, entry.data.length, true);
-    view.setUint32(position + 22, entry.data.length, true);
+    view.setUint32(position + 22, entry.rawLength, true);
     view.setUint16(position + 26, entry.name.length, true);
     position += 30;
     bytes.set(entry.name, position);
@@ -49,10 +55,11 @@ export function zipFiles(files: Readonly<Record<string, string | Uint8Array>>): 
     view.setUint16(position + 4, 20, true);
     view.setUint16(position + 6, 20, true);
     view.setUint16(position + 8, 0x800, true);
+    view.setUint16(position + 10, entry.method, true);
     view.setUint16(position + 14, 0x21, true);
     view.setUint32(position + 16, entry.crc, true);
     view.setUint32(position + 20, entry.data.length, true);
-    view.setUint32(position + 24, entry.data.length, true);
+    view.setUint32(position + 24, entry.rawLength, true);
     view.setUint16(position + 28, entry.name.length, true);
     view.setUint32(position + 42, entry.offset, true);
     position += 46;

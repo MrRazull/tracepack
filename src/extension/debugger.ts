@@ -1,4 +1,4 @@
-import { isTextBody, networkRecords, textBody } from '../capture/net-data.js';
+import { isExactRequestUrl, isTextBody, networkRecords, textBody } from '../capture/net-data.js';
 import type { WireNetwork } from '../capture/net-data.js';
 import { safeText, safeUrl } from '../capture/privacy.js';
 import type { CaptureSource, LocalRecord } from '../capture/protocol.js';
@@ -10,6 +10,8 @@ interface Entry {
   mime: string;
   time: number;
   frame: string | null;
+  initialUrlExact: boolean;
+  redirected: boolean;
 }
 
 let activeSource: DebuggerCapture | null = null;
@@ -42,7 +44,7 @@ export class DebuggerCapture implements CaptureSource {
       });
       await chrome.debugger.sendCommand(this.#target, 'Page.enable');
     } catch (error) {
-      await this.stop();
+      await this.stop().catch(() => undefined);
       throw error;
     }
   }
@@ -50,7 +52,7 @@ export class DebuggerCapture implements CaptureSource {
   async stop(): Promise<void> {
     if (!this.#started) return;
     this.#cleanup();
-    await chrome.debugger.detach(this.#target).catch(() => undefined);
+    await chrome.debugger.detach(this.#target);
   }
 
   #cleanup(): void {
@@ -63,6 +65,7 @@ export class DebuggerCapture implements CaptureSource {
 
   #finish(entry: Entry, losses: string[]): void {
     entry.packet.duration = Math.max(0, performance.now() - entry.time);
+    entry.packet.responseOutcome ??= 'unavailable';
     entry.packet.losses.push(...losses);
     this.emit(networkRecords(entry.packet), entry.frame);
   }
@@ -95,10 +98,14 @@ export class DebuggerCapture implements CaptureSource {
 
     if (method === 'Network.requestWillBeSent') {
       const previous = this.#requests.get(id);
+      const redirectResponse = data.redirectResponse;
       if (previous) {
-        const redirect = record(data.redirectResponse);
+        const redirect = record(redirectResponse);
         if (typeof redirect.status === 'number') previous.packet.status = redirect.status;
-        this.#finish(previous, []);
+        previous.redirected = true;
+        delete previous.packet.requestUrlExact;
+        previous.packet.responseOutcome = 'unavailable';
+        this.#finish(previous, ['net.response_body.unavailable']);
         this.#requests.delete(id);
       }
       const req = record(data.request);
@@ -109,10 +116,14 @@ export class DebuggerCapture implements CaptureSource {
       }
       const httpMethod = req.method.toUpperCase();
       const url = safeUrl(req.url);
+      const followedRedirect = redirectResponse !== undefined || previous !== undefined;
+      const initialUrlExact = Boolean(url) && isExactRequestUrl(req.url, url);
       const entry: Entry = {
         packet: { kind: 'debugger', method: /^[A-Z][A-Z0-9_-]{0,31}$/.test(httpMethod) ? httpMethod : 'UNKNOWN', url,
-          status: null, started: Date.now(), duration: 0, request: null, response: null, losses: [] },
+          status: null, started: Date.now(), duration: 0, request: null, response: null, losses: [],
+          responseOutcome: 'unavailable' },
         mime: '', time: performance.now(), frame: typeof data.frameId === 'string' ? data.frameId : null,
+        initialUrlExact, redirected: followedRedirect,
       };
       if (url && typeof req.postData === 'string') {
         const type = /^[\s]*[\[{]/.test(req.postData) ? 'application/json' : 'text/plain';
@@ -128,15 +139,23 @@ export class DebuggerCapture implements CaptureSource {
       const response = record(data.response);
       if (typeof response.status === 'number' && response.status >= 100 && response.status <= 599) entry.packet.status = response.status;
       if (typeof response.mimeType === 'string') entry.mime = response.mimeType.slice(0, 128);
+      if (entry.packet.status !== null && typeof response.url === 'string' && entry.initialUrlExact && !entry.redirected
+        && isExactRequestUrl(response.url, entry.packet.url)) entry.packet.requestUrlExact = true;
+      else delete entry.packet.requestUrlExact;
     } else if (method === 'Network.loadingFailed') {
       this.#requests.delete(id);
-      this.#finish(entry, []);
+      entry.packet.responseOutcome = 'unavailable';
+      this.#finish(entry, ['net.response_body.unavailable']);
     } else if (method === 'Network.loadingFinished') void this.#readResponse(id, entry);
   }
 
   async #readResponse(id: string, entry: Entry): Promise<void> {
     let loss: string[] = [];
-    if (entry.packet.url && isTextBody(entry.mime)) {
+    const status = entry.packet.status;
+    const bodyless = status !== null && (entry.packet.method === 'HEAD' || [204, 205, 304].includes(status));
+    if (bodyless) entry.packet.responseOutcome = 'empty';
+    else if (entry.packet.url && isTextBody(entry.mime)) {
+      entry.packet.responseOutcome = 'unavailable';
       if (this.useBodies()) {
         try {
           const response = record(await chrome.debugger.sendCommand(this.#target, 'Network.getResponseBody', { requestId: id }));
@@ -146,8 +165,10 @@ export class DebuggerCapture implements CaptureSource {
           loss = ['net.response_body.unavailable'];
         }
       } else loss = ['net.response_body.budget'];
-    } else if (entry.packet.url && entry.mime && entry.packet.status !== 204 && entry.packet.status !== 304 && entry.packet.method !== 'HEAD') {
-      loss = ['net.response_body.unsupported'];
+    } else {
+      entry.packet.responseOutcome = 'unavailable';
+      if (entry.packet.url && entry.mime) loss = ['net.response_body.unsupported'];
+      else if (entry.packet.url) loss = ['net.response_body.unavailable'];
     }
     if (this.#requests.get(id) === entry) {
       this.#requests.delete(id);

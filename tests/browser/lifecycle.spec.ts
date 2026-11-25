@@ -178,6 +178,99 @@ test('автоматически завершает сессию, если во�
   } finally { await extension.context.close(); await site.close(); }
 });
 
+test('завершает запись в popup, если фоновая вкладка не отвечает', async ({}, info) => {
+  test.setTimeout(40_000);
+  const site = await startFixtureServer();
+  const extension = await loadTracepack(info);
+  try {
+    const url = site.baseURL + '/clipboard-target.html';
+    const backgroundUrl = site.baseURL + '/clipboard-source.html';
+    const recordingPage = await extension.context.newPage();
+    const background = await extension.context.newPage();
+    await Promise.all([recordingPage.goto(url), background.goto(backgroundUrl)]);
+    const backgroundTab = await extension.tabId(backgroundUrl);
+    const { session } = await extension.control<{ session: string }>('start', { tabId: await extension.tabId(url) });
+    const read = () => extension.control<TraceEvent[]>('inspect', { session });
+    await recordingPage.locator('input').fill('recorded before save');
+    await expect.poll(async () => (await read()).some((event) => event.type === 'input')).toBe(true);
+
+    const workerUrl = new URL('worker.js', extension.page.url()).href;
+    const worker = extension.context.serviceWorkers().find((item) => item.url() === workerUrl);
+    expect(worker).toBeDefined();
+    await worker!.evaluate((tabId) => {
+      const original = chrome.tabs.sendMessage;
+      const blocked: string[] = [];
+      (globalThis as typeof globalThis & { tracepackBlocked?: string[] }).tracepackBlocked = blocked;
+      chrome.tabs.sendMessage = ((...args: unknown[]) => {
+        const op = (args[1] as { op?: string } | undefined)?.op;
+        if (args[0] === tabId && (op === 'refresh' || op === 'flush')) {
+          blocked.push(op);
+          return new Promise(() => {});
+        }
+        return Reflect.apply(original, chrome.tabs, args);
+      }) as typeof original;
+    }, backgroundTab);
+
+    const popup = extension.page;
+    await popup.goto(new URL('popup.html', popup.url()).href);
+    await popup.locator('#stop').click();
+    const started = Date.now();
+    await expect.poll(() => worker!.evaluate(() =>
+      (globalThis as typeof globalThis & { tracepackBlocked?: string[] }).tracepackBlocked?.length)).toBeGreaterThan(0);
+    await popup.reload();
+    await expect(popup.locator('#status')).toHaveText('Сохраняю запись…');
+    let events: TraceEvent[] = [];
+    try {
+      await expect(popup.locator('#status')).toHaveText('Готово', { timeout: 14_000 });
+    } finally {
+      events = await read();
+      await evidence(info, 'unresponsive-tab.json', {
+        elapsedMs: Date.now() - started,
+        popupStatus: await popup.locator('#status').textContent(),
+        blockedOperations: await worker!.evaluate(() => (globalThis as typeof globalThis & { tracepackBlocked?: string[] }).tracepackBlocked),
+        events: events.map(({ seq, type, dropped }) => ({ seq, type, dropped })),
+      });
+    }
+    expect(events.filter((event) => event.type === 'session.stop')).toHaveLength(1);
+    expect(events.some((event) => event.type === 'input')).toBe(true);
+    expect(events.filter((event) => event.dropped?.kind === 'delivery.flush.unconfirmed'))
+      .toMatchObject([{ dropped: { count: 1, kind: 'delivery.flush.unconfirmed' } }]);
+    await expect(popup.locator('#export')).toBeEnabled();
+  } finally { await extension.context.close(); await site.close(); }
+});
+
+test('завершает запись при зависшем отключении HAR', async ({}, info) => {
+  const site = await startFixtureServer();
+  const extension = await loadTracepack(info);
+  try {
+    const url = site.baseURL + '/clipboard-target.html';
+    const page = await extension.context.newPage();
+    await page.goto(url);
+    const tabId = await extension.tabId(url);
+    const { session } = await extension.control<{ session: string }>('start', { tabId });
+    await extension.control('debugger', { enabled: true, tabId });
+    const workerUrl = new URL('worker.js', extension.page.url()).href;
+    const worker = extension.context.serviceWorkers().find((item) => item.url() === workerUrl);
+    expect(worker).toBeDefined();
+    await worker!.evaluate(() => { chrome.debugger.detach = (() => new Promise<void>(() => {})) as typeof chrome.debugger.detach; });
+
+    const stopped = extension.control('stop').catch(() => undefined);
+    const read = () => extension.control<TraceEvent[]>('inspect', { session });
+    let events: TraceEvent[] = [];
+    try {
+      await expect.poll(async () => {
+        events = await read();
+        return events.filter((event) => event.type === 'session.stop').length;
+      }, { timeout: 8000 }).toBe(1);
+    } finally {
+      await evidence(info, 'unresponsive-debugger.json', { events: events.map(({ seq, type, dropped }) => ({ seq, type, dropped })) });
+    }
+    await stopped;
+    expect(events.filter((event) => event.dropped?.kind === 'net.debugger.detach.unconfirmed'))
+      .toMatchObject([{ dropped: { count: 1, kind: 'net.debugger.detach.unconfirmed' } }]);
+  } finally { await extension.context.close(); await site.close(); }
+});
+
 test('ставит запись на паузу через 90 секунд без действий', async ({}, info) => {
   test.setTimeout(120_000);
   const site = await startFixtureServer();

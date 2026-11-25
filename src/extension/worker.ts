@@ -15,10 +15,14 @@ import { TabSelection } from './selection.js';
 
 const IDLE_ALARM = 'tracepack.idle';
 const IDLE_MS = 90_000;
-const sources = new Map<string, { tabId: number; frameId: number; documentId: string }>();
+const SOURCE_WAIT_MS = 10_000;
+const DEBUGGER_WAIT_MS = 1_500;
+interface CaptureDocument { tabId: number; frameId: number; documentId: string; }
+const sources = new Map<string, CaptureDocument>();
 const selection = new TabSelection();
 let stopOperation: Promise<null> | null = null;
 let debuggerSource: DebuggerCapture | null = null;
+const detaching = new Map<number, Promise<boolean>>();
 let debuggerBodies = true;
 
 function senderTab(sender: chrome.runtime.MessageSender): { id: number; windowId: number; url: string } | null {
@@ -63,10 +67,20 @@ async function scope(sender: chrome.runtime.MessageSender): Promise<CaptureConfi
     frameChain: context?.chain ?? [], disabled: recording?.disabled ?? [], debuggerTab: recording?.debuggerTab ?? null, tab: tab?.id ?? 0 };
 }
 
+async function beforeDeadline<T>(task: Promise<T>, deadline: number): Promise<T | undefined> {
+  let timer: number | undefined;
+  const timeout = new Promise<undefined>((resolve) => { timer = setTimeout(resolve, Math.max(0, deadline - performance.now())); });
+  try { return await Promise.race([task, timeout]); }
+  finally { clearTimeout(timer); }
+}
+
 async function refresh(inject = false): Promise<number> {
-  const tabs = await chrome.tabs.query({});
+  const deadline = performance.now() + SOURCE_WAIT_MS;
+  const tabs = await beforeDeadline(chrome.tabs.query({}), deadline).catch(() => undefined);
+  if (!tabs) return 1;
   const candidates = tabs.filter((tab) => tab.id && allowsCapture(tab.url ?? ''));
-  const outcome = await Promise.allSettled(candidates.map(async (tab) => {
+  let unconfirmed = candidates.length;
+  const updates = candidates.map(async (tab) => {
     const tabId = tab.id!;
     if (inject) {
       const target = { tabId, allFrames: true };
@@ -76,36 +90,56 @@ async function refresh(inject = false): Promise<number> {
     } else {
       await chrome.tabs.sendMessage(tabId, { channel: CAPTURE_CHANNEL, op: 'refresh' });
     }
-  }));
-  return outcome.filter((entry) => entry.status === 'rejected').length;
+    unconfirmed -= 1;
+  });
+  await beforeDeadline(Promise.allSettled(updates), deadline);
+  return unconfirmed;
+}
+
+async function flushDocument(source: CaptureDocument): Promise<boolean> {
+  try {
+    const target = source.documentId ? { documentId: source.documentId } : { frameId: source.frameId };
+    const reply = await chrome.tabs.sendMessage(source.tabId, { channel: CAPTURE_CHANNEL, op: 'flush' }, target) as { ok?: boolean } | undefined;
+    return reply?.ok === true;
+  } catch {
+    const frame = await chrome.webNavigation.getFrame({ tabId: source.tabId, frameId: source.frameId }).catch(() => undefined);
+    return frame === null || Boolean(frame && source.documentId && frame.documentId !== source.documentId);
+  }
 }
 
 async function flushSources(): Promise<number> {
-  let targets = [...sources.values()];
-  if (!targets.length) {
-    const tabs = await chrome.tabs.query({});
-    targets = (await Promise.all(tabs.filter((tab) => tab.id && allowsCapture(tab.url ?? '')).map(async (tab) => {
-      const frames = await chrome.webNavigation.getAllFrames({ tabId: tab.id! }).catch(() => null);
-      return (frames ?? []).map((frame) => ({ tabId: tab.id!, frameId: frame.frameId, documentId: frame.documentId }));
-    }))).flat();
-  }
-  let remaining = targets.length;
-  let failed = 0;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const all = Promise.all(targets.map(async (source) => {
-    try {
-      const reply = await chrome.tabs.sendMessage(source.tabId, { channel: CAPTURE_CHANNEL, op: 'flush' },
-        { documentId: source.documentId }) as { ok?: boolean } | undefined;
-      if (reply?.ok !== true) failed += 1;
-    } catch {
-      const stillOpen = await chrome.webNavigation.getFrame({ tabId: source.tabId, frameId: source.frameId }).catch(() => null);
-      if (stillOpen?.documentId === source.documentId) failed += 1;
-    } finally { remaining -= 1; }
-  }));
-  try {
-    await Promise.race([all, new Promise<void>((resolve) => { timer = setTimeout(resolve, 10_000); })]);
-    return failed + remaining;
-  } finally { clearTimeout(timer); }
+  const deadline = performance.now() + SOURCE_WAIT_MS;
+  const pending = new Set<string>(['tabs']);
+  const sent = new Map<string, Promise<void>>();
+  const flush = (source: CaptureDocument): Promise<void> => {
+    const key = source.documentId || `${source.tabId}:${source.frameId}`;
+    const existing = sent.get(key);
+    if (existing) return existing;
+    pending.add(key);
+    const task = flushDocument(source).then((confirmed) => { if (confirmed) pending.delete(key); });
+    sent.set(key, task);
+    return task;
+  };
+
+  // Известные документы отвечают сразу, пока воркер восстанавливает список остальных фреймов.
+  const known = [...sources.values()].map(flush);
+  const discovery = (async () => {
+    const tabs = await chrome.tabs.query({}).catch(() => undefined);
+    if (!tabs) return;
+    pending.delete('tabs');
+    await Promise.all(tabs.filter((tab) => tab.id && allowsCapture(tab.url ?? '')).map(async (tab) => {
+      const tabId = tab.id!;
+      const key = `frames:${tabId}`;
+      pending.add(key);
+      const frames = await chrome.webNavigation.getAllFrames({ tabId }).catch(() => undefined);
+      if (!frames) return;
+      pending.delete(key);
+      await Promise.all(frames.filter((frame) => allowsCapture(frame.url) || /^about:(?:blank|srcdoc)$/.test(frame.url))
+        .map((frame) => flush({ tabId, frameId: frame.frameId, documentId: frame.documentId ?? '' })));
+    }));
+  })();
+  await beforeDeadline(Promise.all([discovery, ...known]), deadline);
+  return pending.size;
 }
 
 async function scheduleIdle(state: Recording): Promise<void> {
@@ -161,7 +195,8 @@ async function pause(automatic: boolean): Promise<Recording | null> {
   if (paused) {
     await setDebugger(false);
     const lost = await flushSources();
-    if (lost) await browserEvent('dropped', paused.base, { count: lost, kind: 'delivery.flush.unconfirmed' }, true);
+    if (lost) await serial(async () => (await core()).log.append([{ event: draft(paused, paused.base,
+      'dropped', { count: lost, kind: 'delivery.flush.unconfirmed' }) }]));
   }
   return paused ? current() : paused;
 }
@@ -239,25 +274,40 @@ async function receiveBatch(message: BatchMessage, sender: chrome.runtime.Messag
   return { ok: result.ok };
 }
 
-async function browserEvent(type: string, placement: Placement, data: JsonObject = {}, includePaused = false): Promise<void> {
+async function browserEvent(type: string, placement: Placement, data: JsonObject = {}): Promise<void> {
   await serial(async () => {
     const state = await current();
-    if (!state || (state.mode !== 'recording' && !includePaused)) return;
+    if (state?.mode !== 'recording') return;
     const event = draft(state, placement, type, data);
     await (await core()).log.append([{ event }]);
   });
 }
 
+async function disconnectDebugger(tabId: number): Promise<boolean> {
+  let completion = detaching.get(tabId);
+  if (!completion) {
+    const source = debuggerSource;
+    debuggerSource = null;
+    const operation = source ? source.stop() : chrome.debugger.detach({ tabId });
+    completion = operation.then(() => true, () => false);
+    detaching.set(tabId, completion);
+    const pending = completion;
+    void pending.then(() => { if (detaching.get(tabId) === pending) detaching.delete(tabId); });
+  }
+  return (await beforeDeadline(completion, performance.now() + DEBUGGER_WAIT_MS)) === true;
+}
+
 async function setDebugger(enabled: boolean, tabId?: unknown): Promise<void> {
-  await serial(async () => {
+  const refreshNeeded = await serial(async () => {
     const state = await current();
-    if (!state) return;
+    if (!state) return false;
     if (!enabled) {
-      if (debuggerSource) await debuggerSource.stop();
-      else if (state.debuggerTab !== null) await chrome.debugger.detach({ tabId: state.debuggerTab }).catch(() => undefined);
-      debuggerSource = null;
-      if (state.debuggerTab !== null) await save({ ...state, debuggerTab: null });
-      return;
+      if (state.debuggerTab !== null) {
+        const confirmed = await disconnectDebugger(state.debuggerTab);
+        await save({ ...state, debuggerTab: null }, confirmed ? [] : [{ event: draft(state, state.base,
+          'dropped', { count: 1, kind: 'net.debugger.detach.unconfirmed' }) }]);
+      }
+      return state.mode === 'recording';
     }
     if (state.mode !== 'recording') throw new Error('Для HAR нужна активная запись.');
     const tab = await activeTab(tabId);
@@ -265,6 +315,7 @@ async function setDebugger(enabled: boolean, tabId?: unknown): Promise<void> {
     if (!context.allowed) throw new Error('Эта вкладка закрыта политикой захвата.');
     const id = context.placement.tab;
     if (debuggerSource) throw new Error('Сначала отключите захват HAR.');
+    if (detaching.has(id)) throw new Error('Браузер ещё отключает HAR в этой вкладке.');
     debuggerBodies = !state.disabled.includes('response-bodies');
     const receive = (records: LocalRecord[], frame: string | null): void => {
       void serial(async () => {
@@ -285,8 +336,9 @@ async function setDebugger(enabled: boolean, tabId?: unknown): Promise<void> {
     await source.start();
     debuggerSource = source;
     await save({ ...state, debuggerTab: id });
+    return true;
   });
-  await refresh();
+  if (refreshNeeded) await refresh();
 }
 
 async function addMark(message: ControlMessage): Promise<void> {
@@ -368,9 +420,11 @@ void serial(async () => {
   const state = await current();
   if (!state) return { state, refreshNeeded: false };
   if (state.debuggerTab === null) return { state, refreshNeeded: false };
-  await chrome.debugger.detach({ tabId: state.debuggerTab }).catch(() => undefined);
+  const confirmed = await disconnectDebugger(state.debuggerTab);
   const recovered = { ...state, debuggerTab: null };
-  await save(recovered, [{ event: draft(state, state.base, 'dropped', { count: 0, kind: 'net.debugger.worker_restart' }) }]);
+  const items = [{ event: draft(state, state.base, 'dropped', { count: 0, kind: 'net.debugger.worker_restart' }) }];
+  if (!confirmed) items.push({ event: draft(state, state.base, 'dropped', { count: 1, kind: 'net.debugger.detach.unconfirmed' }) });
+  await save(recovered, items);
   return { state: recovered, refreshNeeded: recovered.mode !== 'stopping' };
 }).then(async ({ state, refreshNeeded }) => {
   if (state?.mode === 'stopping') await stop();
@@ -420,6 +474,7 @@ chrome.windows.onFocusChanged.addListener((id) => {
 });
 chrome.windows.onRemoved.addListener((id) => { void serial(async () => selection.forget(id)).catch(report); });
 chrome.tabs.onRemoved.addListener((tab, { windowId }) => {
+  detaching.delete(tab);
   const previous = lastRoute(tab);
   forgetTab(tab);
   for (const [key, value] of sources) if (value.tabId === tab) sources.delete(key);
