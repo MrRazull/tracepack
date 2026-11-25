@@ -5,6 +5,7 @@ import { chromium, expect, test } from '@playwright/test';
 import { build } from 'esbuild';
 import type { openTracepackCore, uuidv7 } from '../../src/core/index.js';
 import type { EventDraft } from '../../src/schema/events.js';
+import { extensionOptions } from '../fixtures/browser/launch.js';
 
 interface CoreFixture {
   openTracepackCore: typeof openTracepackCore;
@@ -41,7 +42,7 @@ test('ядро работает в настоящем MV3 воркере Chromiu
   ]);
 
   const context = await chromium.launchPersistentContext('', {
-    channel: 'chromium',
+    ...extensionOptions,
     headless: true,
     args: ['--disable-extensions-except=' + extension, '--load-extension=' + extension],
   });

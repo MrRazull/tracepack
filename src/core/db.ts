@@ -7,6 +7,7 @@ export const INDEXES = {
 } as const;
 
 export const ENCRYPTION_SETTING = 'vault.encryptNew';
+export const RAW_PURGED_SESSION_PREFIX = 'vault.rawPurged:';
 
 export function requestResult<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {

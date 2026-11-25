@@ -1,4 +1,5 @@
-import { classifyValue } from '../core/privacy.js';
+import { classifyValue, isCredentialName } from '../core/privacy.js';
+import { isElementFingerprint, isStateData } from '../schema/events.js';
 import type { JsonValue } from '../schema/events.js';
 
 const deniedSuffixes = [
@@ -10,12 +11,11 @@ const deniedSuffixes = [
   'gosuslugi.ru', 'emias.info', 'sberhealth.ru', 'docdoc.ru', 'doctolib.fr',
 ];
 const deniedLabel = /(?:^|[.-])(?:bank(?:ing)?|payments?|checkout|billing|medical|medicine|clinic|hospital|mychart)(?=[.-]|$)/i;
-const credentialKey = /^(?:authorization|proxy[-_]?authorization|(?:set[-_]?)?cookies?2?|(?:user[-_]?)?pass(?:word|wd)?|client[-_]?secret|(?:access[-_]?|refresh[-_]?|id[-_]?)?token|api[-_]?key|credential(?:s)?|session(?:[-_]?id)?|signature|sig|x[-_]?(?:amz|goog)[-_].+|samlresponse|oauth[-_]?code|otp|code[-_]?verifier)$/i;
 const personalKey = /^(?:email|phone|mobile|full[-_]?name|first[-_]?name|last[-_]?name|passport|ssn|address)$/i;
 const hidden = '[redacted]';
 
 export function isCredentialKey(key: string): boolean {
-  return credentialKey.test(key.trim());
+  return isCredentialName(key);
 }
 
 export function allowsCapture(url: string): boolean {
@@ -69,18 +69,54 @@ export function safeUrl(input: string, base?: string): string {
   }
 }
 
-/** Гигиена открытых метаданных, включая события более поздних версий. */
-export function sanitizeMetadata(value: JsonValue): JsonValue {
+type MetadataContext = 'normal' | 'element-name' | 'element-attrs' | 'element-anchors' | 'element-anchor'
+  | 'state-changed' | 'state-anchor' | 'structural-sig';
+
+function isRecord(value: JsonValue): value is Record<string, JsonValue> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isElementAnchor(value: JsonValue): boolean {
+  return isRecord(value) && typeof value.kind === 'string' && typeof value.sig === 'string';
+}
+
+function isStateChangedAnchor(value: JsonValue): boolean {
+  return isRecord(value) && typeof value.sig === 'string' && Object.hasOwn(value, 'before') && Object.hasOwn(value, 'after');
+}
+
+function sanitize(value: JsonValue, field = '', context: MetadataContext = 'normal'): JsonValue {
   if (typeof value === 'string') {
     if (/^https?:\/\//i.test(value)) return safeUrl(value);
-    return classifyValue(value).class === 'plain' ? value : hidden;
+    const structuralText = context === 'element-name' || context === 'element-attrs' || context === 'structural-sig';
+    const classification = structuralText ? classifyValue(value) : classifyValue(value, { name: field });
+    return classification.class === 'plain' ? value : hidden;
   }
   if (value === null || typeof value !== 'object') return value;
-  if (Array.isArray(value)) return value.map(sanitizeMetadata);
-  // В якорях sig — подпись DOM, а в URL и телах тот же ключ может быть секретом.
-  const anchor = typeof value.sig === 'string' && (typeof value.kind === 'string' || (Object.hasOwn(value, 'before') && Object.hasOwn(value, 'after')));
-  return Object.fromEntries(Object.entries(value).filter(([key]) => (key === 'sig' && anchor) || !isCredentialKey(key)).map(([key, item]) => [
-    key,
-    personalKey.test(key) && typeof item === 'string' ? hidden : sanitizeMetadata(item),
-  ]));
+  if (Array.isArray(value)) {
+    if (context === 'element-anchors') return value.map((item) => sanitize(item, field, 'element-anchor'));
+    if (context === 'state-changed') return value.map((item) => sanitize(item, field, 'state-anchor'));
+    return value.map((item) => sanitize(item, field, context));
+  }
+
+  const element = isElementFingerprint(value);
+  const state = isStateData(value);
+  const structuralSig = (context === 'element-anchor' && isElementAnchor(value))
+    || (context === 'state-anchor' && isStateChangedAnchor(value));
+  return Object.fromEntries(Object.entries(value).filter(([key]) =>
+    !(isCredentialKey(key) && !(key === 'sig' && structuralSig))).map(([key, item]) => {
+    const childContext: MetadataContext = key === 'sig' && structuralSig ? 'structural-sig'
+      : element && key === 'name' ? 'element-name'
+      : element && key === 'attrs' ? 'element-attrs'
+      : element && key === 'anchors' ? 'element-anchors'
+      : state && key === 'changed' ? 'state-changed'
+      : context === 'element-attrs' ? 'element-attrs'
+      : 'normal';
+    const sanitized = sanitize(item, key, childContext);
+    return [key, personalKey.test(key) && typeof item === 'string' && childContext === 'normal' ? hidden : sanitized];
+  }));
+}
+
+/** Гигиена открытых метаданных, включая события более поздних версий. */
+export function sanitizeMetadata(value: JsonValue): JsonValue {
+  return sanitize(value);
 }

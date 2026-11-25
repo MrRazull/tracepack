@@ -1,4 +1,5 @@
 import { defineConfig } from '@playwright/test';
+import { browserOptions } from './tests/fixtures/browser/launch.js';
 
 export default defineConfig({
   testDir: './tests/browser',
@@ -8,5 +9,6 @@ export default defineConfig({
   use: {
     browserName: 'chromium',
     headless: true,
+    launchOptions: browserOptions,
   },
 });

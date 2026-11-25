@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from '@playwright/test';
 import type { BrowserContext, Page, TestInfo } from '@playwright/test';
+import { extensionOptions } from './launch.js';
 
 export interface ExtensionFixture {
   context: BrowserContext;
@@ -12,13 +13,13 @@ export interface ExtensionFixture {
 }
 
 export async function loadTracepack(testInfo: TestInfo): Promise<ExtensionFixture> {
-  const dist = fileURLToPath(new URL('../../../dist/', import.meta.url));
+  const dist = process.env.TRACEPACK_TEST_DIST ?? fileURLToPath(new URL('../../../dist/', import.meta.url));
   const extension = testInfo.outputPath('tracepack');
   await cp(dist, extension, { recursive: true });
   await writeFile(join(extension, 'probe.html'), '<!doctype html><meta charset="utf-8"><title>Фикстура Tracepack</title>');
   // Короткий временный профиль Chromium оставляет запас для файлов LevelDB на Windows.
   const context = await chromium.launchPersistentContext('', {
-    channel: 'chromium', headless: true,
+    ...extensionOptions, headless: true,
     acceptDownloads: true, downloadsPath: testInfo.outputPath('downloads'),
     args: ['--disable-extensions-except=' + extension, '--load-extension=' + extension],
   });

@@ -66,3 +66,72 @@ test('скачивает ZIP, раскрывает выбранное значе
     expect(after).toContainEqual(expect.objectContaining({ type: 'dropped', data: { count: removed, kind: 'vault.raw.purged' } }));
   } finally { await extension.context.close(); await site.close(); }
 });
+
+test('удаляет чувствительные URL-параметры и заголовки из записи и ZIP по умолчанию', async ({}, info) => {
+  const site = await startFixtureServer();
+  const extension = await loadTracepack(info);
+  try {
+    const protectedUrlValues = ['tracepack-audit-session', 'tracepack-audit-jwt'];
+    const authorization = 'Bearer tracepack-audit-bearer';
+    const cookie = 'tracepack-audit-cookie';
+    const url = new URL('/spa-api.html', site.baseURL);
+    url.search = new URLSearchParams({ period: '30d', session_key: protectedUrlValues[0]!, jwt: protectedUrlValues[1]! }).toString();
+    await extension.context.addCookies([{ name: 'fixture_session', value: cookie, url: site.baseURL }]);
+    const page = await extension.context.newPage();
+    await page.goto(url.href);
+    const { session } = await extension.control<{ session: string }>('start', { tabId: await extension.tabId(url.href) });
+    const requested = page.waitForRequest((request) => new URL(request.url()).pathname === '/api/orders' && request.method() === 'POST');
+    const status = await page.evaluate(async (token) => (await fetch('/api/orders', {
+      method: 'POST', headers: { Authorization: token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ customerId: 'AUDIT-27', items: [{ sku: 'AUDIT-42' }] }),
+    })).status, authorization);
+    expect(status).toBe(201);
+    const headers = await (await requested).allHeaders();
+    const authorizationSent = headers.authorization === authorization;
+    const cookieSent = headers.cookie?.includes(cookie) === true;
+    expect(authorizationSent).toBe(true);
+    expect(cookieSent).toBe(true);
+    const read = () => extension.control<TraceEvent[]>('inspect', { session });
+    await expect.poll(async () => (await read()).some((event) => event.type === 'net' && event.data.status === 201)).toBe(true);
+    await extension.control('stop');
+
+    const events = await read();
+    const captured = JSON.stringify(events);
+    const { id } = await extension.control<{ id: number }>('export', { sessions: [session], saveAs: false });
+    const archive = await downloaded(extension, id, info.outputPath('downloads'));
+    const exported = [...archive.values()].map((file) => file.toString()).join('\n');
+    const secrets = [...protectedUrlValues, authorization, cookie];
+    const result = { authorizationSent, cookieSent, capturedSentinels: secrets.map((item) => captured.includes(item)),
+      exportedSentinels: secrets.map((item) => exported.includes(item)), keptPeriod: exported.includes('period=30d') };
+    const evidence = JSON.stringify(result, null, 2);
+    await info.attach('privacy-network.json', { body: Buffer.from(evidence), contentType: 'application/json' });
+    if (process.env.TRACEPACK_AUDIT) console.log(evidence);
+    expect(result.capturedSentinels).toEqual([false, false, false, false]);
+    expect(result.exportedSentinels).toEqual([false, false, false, false]);
+    expect(result.keptPeriod).toBe(true);
+  } finally { await extension.context.close(); await site.close(); }
+});
+
+test('отмечает переход на запрещённый домен и пропускает его DOM', async ({}, info) => {
+  const site = await startFixtureServer();
+  const extension = await loadTracepack(info);
+  try {
+    const url = site.baseURL + '/clipboard-target.html';
+    const blockedUrl = 'http://bank.tracepack.invalid/private-page';
+    const page = await extension.context.newPage();
+    await page.route(blockedUrl, (route) => route.fulfill({ contentType: 'text/html',
+      body: '<label>Private field <input></label><button>Private button</button>' }));
+    await page.goto(url);
+    const { session } = await extension.control<{ session: string }>('start', { tabId: await extension.tabId(url) });
+    const read = () => extension.control<TraceEvent[]>('inspect', { session });
+    await page.goto(blockedUrl);
+    await page.getByRole('textbox').fill('tracepack-fixture-private-field');
+    await page.getByRole('button').click();
+    await expect.poll(async () => (await read()).some((event) => event.type === 'dropped' && event.data.kind === 'privacy.domain')).toBe(true);
+    await extension.control('stop');
+    const events = await read();
+    expect(events).toContainEqual(expect.objectContaining({ type: 'navigate', data: expect.objectContaining({ blocked: true, url: '' }) }));
+    expect(events.some((event) => ['input', 'click', 'key', 'net'].includes(event.type))).toBe(false);
+    expect(JSON.stringify(events)).not.toContain('bank.tracepack.invalid');
+  } finally { await extension.context.close(); await site.close(); }
+});

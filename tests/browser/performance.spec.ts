@@ -2,6 +2,7 @@ import { chromium, expect, test } from '@playwright/test';
 import { build } from 'esbuild';
 import { fileURLToPath } from 'node:url';
 import { CAPTURE_LIMITS } from '../../src/core/budget.js';
+import { browserOptions } from '../fixtures/browser/launch.js';
 
 const WORKLOAD_MS = 10_000;
 const TICK_MS = 100;
@@ -31,7 +32,7 @@ interface RendererHarnessWindow extends Window {
 
 test('DOM-захват укладывается в пределы p95, времени работы и памяти рендерера', async ({}, testInfo) => {
   test.setTimeout(30_000);
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({ ...browserOptions, headless: true });
   const context = await browser.newContext();
   const page = await context.newPage();
   const cdp = await context.newCDPSession(page);

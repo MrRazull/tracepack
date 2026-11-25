@@ -27,10 +27,46 @@ describe('Детерминированный бандл', () => {
     const click = log.find((item) => item.type === 'click')!;
     const extension = { key: ['значение', { count: 4 }], next: true };
     const enriched = { ...click, new_envelope: extension, data: { ...click.data, new_data: extension } };
-    for (const rules of [1, 2] as const) {
+    for (const rules of [1, 2, 3, 4] as const) {
       const steps: unknown = JSON.parse(derive([enriched], rules).files['steps.json']!);
       expect(steps).toMatchObject({ evidence: [enriched] });
     }
+  });
+
+  it('оставляет Enter без цели наблюдением рядом с подтверждённым POST', () => {
+    const log = trace('spa-api-form');
+    const key = log.find((event) => event.type === 'key')!;
+    const click = log.find((event) => event.type === 'click')!;
+    const prior = derive(log, 3).files;
+    const current = derive(log, 4).files;
+    expect(current['recipe.md']).toContain('Наблюдение «Enter»');
+    expect(prior['recipe.md']).toContain('Нажмите клавишу «Enter»');
+    const { steps, evidence } = JSON.parse(current['steps.json']!);
+    expect(steps.find((step: { id: string }) => step.id === key.id)).toMatchObject({
+      operation: 'key', execution: 'observe', action_ref: click.id, observations: [key.id],
+    });
+    expect(evidence).toContainEqual(key);
+    expect(derive([...log].reverse(), 4).files).toEqual(current);
+
+    const state = log.find((event) => event.type === 'state')!;
+    const withKeyState = log.map((event) => event.id === state.id ? { ...state, data: { ...state.data, step: key.id } } : event);
+    expect(derive(withKeyState, 4).files['recipe.md']).toContain('Нажмите клавишу «Enter»');
+  });
+
+  it('по правилам 3 ставит отложенные клики до и после перехода по навигации', () => {
+    const log = trace('clipboard-tabs');
+    const click = log.find((event) => event.type === 'click')!;
+    const start = { ...click, id: nextId(), seq: 1, ts: 100, type: 'session.start', data: {} };
+    const nav = { ...click, id: nextId(), seq: 2, ts: 200, nav: nextId(), type: 'navigate', data: {} };
+    const before = { ...click, id: nextId(), seq: 3, ts: 195 };
+    const after = { ...click, id: nextId(), seq: 4, ts: 195, nav: nav.nav };
+    const events = [start, nav, before, after];
+    const order = (rules: 2 | 3): string[] => JSON.parse(derive(events, rules).files['steps.json']!).steps
+      .map((step: { id: string }) => step.id);
+    expect(order(2)).toEqual([nav.id, before.id, after.id]);
+    expect(order(3)).toEqual([before.id, nav.id, after.id]);
+    expect(derive([...events].reverse(), 3).files).toEqual(derive(events, 3).files);
+    expect(JSON.parse(derive(events, 3).files['steps.json']!).evidence.map((event: TraceEvent) => event.seq)).toEqual([1, 2, 3, 4]);
   });
 
   it('склеивает ввод, дедуплицирует сеть и сохраняет исходные действия', () => {

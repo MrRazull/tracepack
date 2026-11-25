@@ -11,11 +11,12 @@ import { badge, core, current, draft, save, serial } from './recording.js';
 import type { Placement, Recording } from './recording.js';
 import { forgetTab, lastRoute, route } from './routes.js';
 import type { Route } from './routes.js';
+import { TabSelection } from './selection.js';
 
 const IDLE_ALARM = 'tracepack.idle';
 const IDLE_MS = 90_000;
 const sources = new Map<string, { tabId: number; frameId: number; documentId: string }>();
-const selection = new Map<number, number>();
+const selection = new TabSelection();
 let stopOperation: Promise<null> | null = null;
 let debuggerSource: DebuggerCapture | null = null;
 let debuggerBodies = true;
@@ -29,7 +30,7 @@ function senderTab(sender: chrome.runtime.MessageSender): { id: number; windowId
 async function senderRoute(sender: chrome.runtime.MessageSender, alternative = ''): Promise<Route | null> {
   const tab = senderTab(sender);
   if (!tab) return null;
-  return route(tab.id, tab.windowId, sender.frameId ?? 0, sender.documentId ?? '', sender.url ?? alternative, tab.url);
+  return route(tab.id, tab.windowId, sender.frameId ?? 0, sender.documentId ?? '', sender.url ?? alternative, tab.url, { remember: false });
 }
 
 async function tabRoute(tab: chrome.tabs.Tab): Promise<Route> {
@@ -131,6 +132,7 @@ async function start(message: ControlMessage): Promise<Recording> {
       disabled: [], debuggerTab: null, stopDetail: null,
     };
     sources.clear();
+    selection.change(path.placement.window, path.placement.tab, true);
     debuggerBodies = true;
     await save(state, [{ event: draft(state, state.base, 'session.start', { goal: state.goal, url: path.url }) }]);
     await scheduleIdle(state);
@@ -364,9 +366,15 @@ chrome.commands.onCommand.addListener((command) => { if (command === 'toggle-rec
 chrome.alarms.onAlarm.addListener((alarm) => { if (alarm.name === IDLE_ALARM) void pause(true).catch(report); });
 void serial(async () => {
   const state = await current();
-  if (state?.debuggerTab == null) return;
+  if (!state) return { state, refreshNeeded: false };
+  if (state.debuggerTab === null) return { state, refreshNeeded: false };
   await chrome.debugger.detach({ tabId: state.debuggerTab }).catch(() => undefined);
-  await save({ ...state, debuggerTab: null }, [{ event: draft(state, state.base, 'dropped', { count: 0, kind: 'net.debugger.worker_restart' }) }]);
+  const recovered = { ...state, debuggerTab: null };
+  await save(recovered, [{ event: draft(state, state.base, 'dropped', { count: 0, kind: 'net.debugger.worker_restart' }) }]);
+  return { state: recovered, refreshNeeded: recovered.mode !== 'stopping' };
+}).then(async ({ state, refreshNeeded }) => {
+  if (state?.mode === 'stopping') await stop();
+  else if (refreshNeeded) await refresh();
 }).catch(report);
 chrome.runtime.onStartup.addListener(() => { void current().then(async (state) => {
   if (state?.mode === 'stopping') await stop();
@@ -385,25 +393,32 @@ chrome.tabs.onCreated.addListener((tab) => { void serial(async () => {
   await (await core()).log.append(items);
 }).catch(report); });
 
-function activate(info: { tabId: number; windowId: number }): void {
-  void serial(async () => {
-    const state = await current();
-    const earlier = selection.get(info.windowId);
-    selection.set(info.windowId, info.tabId);
-    if (state?.mode !== 'recording' || earlier === info.tabId) return;
-    const tab = await chrome.tabs.get(info.tabId).catch(() => null);
-    if (!tab) return;
-    const path = await tabRoute(tab);
-    await save({ ...state, base: path.placement, lastActivity: Date.now() }, [{ event: draft(state, path.placement,
-      'tab.activate', { previous_tab: earlier ?? null, url: path.url }) }]);
-  }).catch(report);
+async function activate(info: { tabId: number; windowId: number }, focused = false): Promise<void> {
+  const state = await current();
+  const previous = selection.change(info.windowId, info.tabId, focused);
+  if (state?.mode !== 'recording' || !previous) return;
+  const tab = await chrome.tabs.get(info.tabId).catch(() => null);
+  if (!tab) return;
+  const path = await tabRoute(tab);
+  const event = draft(state, path.placement, 'tab.activate', { previous_tab: previous.previousTab, url: path.url,
+    ...(previous.previousWindow === null ? {} : { previous_window: previous.previousWindow }) });
+  const items = [{ event }];
+  if (previous.previousFocusedTab !== null) {
+    items.push({ event: draft(state, path.placement, 'tab.link', { source_tab: previous.previousFocusedTab, target_tab: info.tabId,
+      link_id: uuidv7(), target_event: event.id, relation: 'window-focus' }) });
+  }
+  await save({ ...state, base: path.placement, lastActivity: Math.max(state.lastActivity, event.ts) }, items);
 }
 
-chrome.tabs.onActivated.addListener(activate);
+chrome.tabs.onActivated.addListener((info) => { void serial(() => activate(info)).catch(report); });
 chrome.windows.onFocusChanged.addListener((id) => {
   if (id <= 0) return;
-  void chrome.tabs.query({ windowId: id, active: true }).then(([tab]) => { if (tab?.id) activate({ tabId: tab.id, windowId: id }); }).catch(report);
+  void serial(async () => {
+    const [tab] = await chrome.tabs.query({ windowId: id, active: true });
+    if (tab?.id) await activate({ tabId: tab.id, windowId: id }, true);
+  }).catch(report);
 });
+chrome.windows.onRemoved.addListener((id) => { void serial(async () => selection.forget(id)).catch(report); });
 chrome.tabs.onRemoved.addListener((tab, { windowId }) => {
   const previous = lastRoute(tab);
   forgetTab(tab);
@@ -420,10 +435,11 @@ function navigating(event: Navigation, cause: string): void {
     const tab = await chrome.tabs.get(event.tabId).catch(() => null);
     if (!tab) return;
     const earlier = lastRoute(event.tabId, event.frameId);
+    const ts = Math.max(0, Math.round(event.timeStamp));
     const path = await route(event.tabId, tab.windowId, event.frameId, event.documentId ?? '', event.url,
-      event.frameId === 0 ? event.url : tab.url ?? '', true);
+      event.frameId === 0 ? event.url : tab.url ?? '', { navigationAt: ts });
     const items = [{ event: draft(state, path.placement, 'navigate', { url: path.url, from: earlier?.url ?? '', cause,
-      blocked: !path.allowed }, uuidv7(), Math.max(0, Math.round(event.timeStamp))) }];
+      blocked: !path.allowed }, uuidv7(), ts) }];
     if (!path.allowed) items.push({ event: draft(state, path.placement, 'dropped', { count: 1,
       kind: /^https?:/i.test(event.url) ? 'privacy.domain' : 'capture.unsupported_surface' }) });
     await (await core()).log.append(items);

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Tracepack",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Локальная запись действий в браузере и экспорт сценария.",
   "minimum_chrome_version": "120",
   "permissions": ["alarms", "debugger", "downloads", "scripting", "storage", "tabs", "webNavigation"],

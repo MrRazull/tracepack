@@ -2,10 +2,10 @@ import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { makeDroppedEvent, openTracepackCore, uuidv7 } from '../src/core/index.js';
 import type { RawValueInput, TracepackCore } from '../src/core/index.js';
-import { INDEXES, openDatabase, requestResult, STORES, transaction } from '../src/core/db.js';
+import { INDEXES, openDatabase, RAW_PURGED_SESSION_PREFIX, requestResult, STORES, transaction } from '../src/core/db.js';
 import type { VaultRecord } from '../src/core/vault.js';
 import { isTraceEvent } from '../src/schema/events.js';
-import type { EventDraft, JsonValue } from '../src/schema/events.js';
+import type { EventDraft, JsonObject, JsonValue } from '../src/schema/events.js';
 
 const startTime = 1_766_000_000_000;
 const position = { session: 's_01', process: 'p_01', take: 1, tab: 7, window: 1, frame: 'f0', nav: 'n_01', surface: 'browser' };
@@ -89,6 +89,22 @@ describe('Журнал и vault', () => {
     expect(stored.map((event) => event.seq)).toEqual([1, 2, 3]);
     expect(await right.log.readSession(position.session, { afterSeq: 1, limit: 1 })).toEqual(stored.slice(1, 2));
     expect(stored.find((event) => event.type === 'dropped')?.dropped).toEqual({ count: 0, kind: 'budget.queue' });
+  });
+
+  it('проверяет JSON-форму checkpoint при записи и чтении', async () => {
+    const core = await open();
+    const checkpoint = { mode: 'recording', state: { active: true } };
+    await core.log.append([], { checkpoint });
+    await expect(core.log.append([], { checkpoint: 17 as unknown as JsonObject })).rejects.toThrow('Некорректное состояние');
+    expect(await core.log.checkpoint()).toEqual(checkpoint);
+
+    const db = await openDatabase();
+    try {
+      await transaction(db, [STORES.settings], 'readwrite', async (tx) => {
+        await requestResult(tx.objectStore(STORES.settings).put(['bad'], 'capture.checkpoint'));
+      });
+    } finally { db.close(); }
+    await expect(core.log.checkpoint()).rejects.toThrow('Состояние записи повреждено');
   });
 
   it('откатывает и событие, и raw при конфликте ID внутри батча', async () => {
@@ -175,5 +191,78 @@ describe('Журнал и vault', () => {
     expect(replay.value).toEqual(staged.value);
     expect((await reopened.log.append([{ event, values: [replay] }]))[0]?.duplicate).toBe(true);
     expect(await reopened.vault.readRaw(replay.value.raw_ref!)).toBeNull();
+  });
+
+  it('блокирует raw при append, конкурирующем с purge, и оставляет поздние события с dropped-маркером', async () => {
+    const core = await open();
+    const original = await core.vault.prepareValue(input('synthetic old raw'));
+    await core.log.append([{ event: draft({ value: original.value }), values: [original] }]);
+
+    const lateOne = await core.vault.prepareValue(input('synthetic late raw one'));
+    const lateTwo = await core.vault.prepareValue(input('synthetic late raw two'));
+    const eventOne = draft({ value: lateOne.value });
+    const eventTwo = draft({ value: lateTwo.value });
+    const purge = core.vault.purge(position.session);
+    const append = core.log.append([
+      { event: eventOne, values: [lateOne] },
+      { event: eventTwo, values: [lateTwo] },
+    ]);
+
+    const [removed, receipts] = await Promise.all([purge, append]);
+    expect(removed).toBe(1);
+    expect(receipts.map((receipt) => receipt.duplicate)).toEqual([false, false]);
+    expect(await core.vault.readRaw(original.value.raw_ref!)).toBeNull();
+    expect(await core.vault.readRaw(lateOne.value.raw_ref!)).toBeNull();
+    expect(await core.vault.readRaw(lateTwo.value.raw_ref!)).toBeNull();
+    const events = await core.log.readSession(position.session);
+    expect(events.map((event) => event.seq)).toEqual([1, 2, 3, 4, 5]);
+    expect(events[1]).toMatchObject({ type: 'dropped', data: { count: 1, kind: 'vault.raw.purged' } });
+    expect(events[2]).toEqual({ ...eventOne, seq: 3 });
+    expect(events[3]).toEqual({ ...eventTwo, seq: 4 });
+    expect(events[4]).toMatchObject({ type: 'dropped', data: { count: 2, kind: 'vault.raw.purged.late' } });
+    expect(isTraceEvent(events[4])).toBe(true);
+
+    expect(await core.log.append([{ event: eventOne, values: [lateOne] }])).toEqual([
+      { id: eventOne.id, seq: 3, duplicate: true },
+    ]);
+    expect((await core.log.readSession(position.session)).length).toBe(5);
+
+    const nextSession = 's_new';
+    const active = await core.vault.prepareValue(input('synthetic next-session raw'));
+    await core.log.append([{ event: draft({ value: active.value }, { session: nextSession }), values: [active] }]);
+    expect(await core.vault.readRaw(active.value.raw_ref!)).toBe('synthetic next-session raw');
+  });
+
+  it('распознаёт legacy purge marker без tombstone при первой поздней записи', async () => {
+    const core = await open();
+    const source = await core.vault.prepareValue(input('synthetic legacy raw'));
+    await core.log.append([{ event: draft({ value: source.value }), values: [source] }]);
+    expect(await core.vault.purge(position.session)).toBe(1);
+
+    const db = await openDatabase();
+    try {
+      await transaction(db, [STORES.settings], 'readwrite', async (tx) => {
+        await requestResult(tx.objectStore(STORES.settings).delete(RAW_PURGED_SESSION_PREFIX + position.session));
+      });
+    } finally { db.close(); }
+
+    const late = await core.vault.prepareValue(input('synthetic late legacy raw'));
+    await core.log.append([{ event: draft({ value: late.value }), values: [late] }]);
+    expect(await core.vault.readRaw(late.value.raw_ref!)).toBeNull();
+    expect((await core.log.readSession(position.session)).at(-1)).toMatchObject({
+      type: 'dropped', data: { count: 1, kind: 'vault.raw.purged.late' },
+    });
+  });
+
+  it('помнит purge пустой сессии и не раскрывает raw, который пришёл после него', async () => {
+    const core = await open();
+    const session = 's_empty';
+    expect(await core.vault.purge(session)).toBe(0);
+    const late = await core.vault.prepareValue(input('synthetic raw after empty purge'));
+    await core.log.append([{ event: draft({ value: late.value }, { session }), values: [late] }]);
+    expect(await core.vault.readRaw(late.value.raw_ref!)).toBeNull();
+    expect((await core.log.readSession(session)).at(-1)).toMatchObject({
+      type: 'dropped', data: { count: 1, kind: 'vault.raw.purged.late' },
+    });
   });
 });

@@ -1,35 +1,79 @@
 import { allowsCapture, isCredentialKey, safeUrl } from '../capture/privacy.js';
 import { classifyValue } from '../core/privacy.js';
-import { isValueRef } from '../schema/events.js';
+import { isElementFingerprint, isStateData, isValueRef } from '../schema/events.js';
 import type { JsonValue, TraceEvent } from '../schema/events.js';
 
 const redacted = '[redacted]';
 const privateMaterial = /^(?:raw|plaintext|password|preview|sample|example)$/i;
 const personLabel = /^(?:email|phone|passport|ssn|address|full[-_]?name|first[-_]?name|last[-_]?name)$/i;
+type RedactContext = 'normal' | 'element-name' | 'element-attrs' | 'element-anchors' | 'element-anchor'
+  | 'state-changed' | 'state-anchor' | 'structural-sig';
 
-export function redact(value: JsonValue, field = ''): JsonValue {
+function isRecord(value: JsonValue): value is Record<string, JsonValue> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isDomLocator(value: JsonValue): boolean {
+  if (isElementFingerprint(value)) return true;
+  if (!isRecord(value)) return false;
+  return typeof value.tag === 'string' && typeof value.path === 'string'
+    && typeof value.fp === 'string' && /^sha1:[0-9a-f]{40}$/i.test(value.fp)
+    && Array.isArray(value.anchors) && Array.isArray(value.frame_chain);
+}
+
+function isElementAnchor(value: JsonValue): boolean {
+  return isRecord(value) && typeof value.kind === 'string' && typeof value.sig === 'string';
+}
+
+function isStateChangedAnchor(value: JsonValue): boolean {
+  return isRecord(value) && typeof value.sig === 'string' && Object.hasOwn(value, 'before') && Object.hasOwn(value, 'after');
+}
+
+function redactValue(value: JsonValue, field: string, context: RedactContext): JsonValue {
   if (typeof value === 'string') {
     if (/^https?:\/\//i.test(value)) return allowsCapture(value) ? safeUrl(value) : redacted;
-    if (/^data:/i.test(value) || personLabel.test(field) || classifyValue(value).class !== 'plain') return redacted;
+    if (/^data:/i.test(value)) return redacted;
+    const structuralText = context === 'element-name' || context === 'element-attrs' || context === 'structural-sig';
+    const classification = structuralText ? classifyValue(value) : classifyValue(value, { name: field });
+    if ((!structuralText && personLabel.test(field)) || classification.class !== 'plain') return redacted;
     return value;
   }
   if (value === null || typeof value !== 'object') return value;
-  if (Array.isArray(value)) return value.map((item) => redact(item, field));
+  if (Array.isArray(value)) {
+    if (context === 'element-anchors') return value.map((item) => redactValue(item, field, 'element-anchor'));
+    if (context === 'state-changed') return value.map((item) => redactValue(item, field, 'state-anchor'));
+    return value.map((item) => redactValue(item, field, context));
+  }
+  const domLocator = isDomLocator(value);
+  const state = isStateData(value);
   const privateValue = isValueRef(value) && value.class !== 'plain';
-  const structuralSig = typeof value.sig === 'string' && ('kind' in value || ('before' in value && 'after' in value));
+  const structuralSig = (context === 'element-anchor' && isElementAnchor(value))
+    || (context === 'state-anchor' && isStateChangedAnchor(value));
   return Object.fromEntries(Object.entries(value).map(([key, item]) => {
-    const credential = isCredentialKey(key) && key !== 'session' && (key !== 'sig' || !structuralSig);
+    const credential = isCredentialKey(key) && !(key === 'sig' && structuralSig);
     const mask = credential || /^(?:raw|plaintext)$/i.test(key) || (privateValue && privateMaterial.test(key));
-    return [key, mask ? redacted : redact(item, key)];
+    const childContext: RedactContext = key === 'sig' && structuralSig ? 'structural-sig'
+      : domLocator && key === 'name' ? 'element-name'
+      : domLocator && key === 'attrs' ? 'element-attrs'
+      : domLocator && key === 'anchors' ? 'element-anchors'
+      : state && key === 'changed' ? 'state-changed'
+      : context === 'element-attrs' ? 'element-attrs'
+      : 'normal';
+    return [key, mask ? redacted : redactValue(item, key, childContext)];
   }));
+}
+
+export function redact(value: JsonValue, field = ''): JsonValue {
+  return redactValue(value, field, 'normal');
 }
 
 export function redactEvent(event: TraceEvent): TraceEvent {
   const clean = redact(event) as TraceEvent;
   // Идентификаторы конверта не являются полями данных сайта.
   for (const key of ['id', 'session', 'process', 'frame', 'nav', 'surface', 'type'] as const) clean[key] = event[key];
-  if (clean.type === 'key' && clean.data.privacy && typeof clean.data.privacy === 'object'
-    && !Array.isArray(clean.data.privacy) && clean.data.privacy.password === true) {
+  const originalPrivacy = event.data.privacy;
+  if (event.type === 'key' && originalPrivacy && typeof originalPrivacy === 'object'
+    && !Array.isArray(originalPrivacy) && originalPrivacy.password === true) {
     clean.data.key = redacted;
     clean.data.code = '';
   }

@@ -1,6 +1,6 @@
 import { isEventDraft, isJsonValue, isValueRef } from '../schema/events.js';
 import type { DroppedSummary, EventDraft, JsonObject, JsonValue, TraceEvent } from '../schema/events.js';
-import { ENCRYPTION_SETTING, INDEXES, requestResult, STORES, transaction } from './db.js';
+import { ENCRYPTION_SETTING, INDEXES, RAW_PURGED_SESSION_PREFIX, requestResult, STORES, transaction } from './db.js';
 import { uuidv7 } from './ids.js';
 import type { PreparedValue, StagedVault, VaultRecord } from './vault.js';
 
@@ -35,6 +35,10 @@ const LAST_SEQ = Number.MAX_SAFE_INTEGER;
 const DEFAULT_PAGE_SIZE = 256;
 const MAX_PAGE_SIZE = 1000;
 const CHECKPOINT = 'capture.checkpoint';
+
+function isJsonObject(value: unknown): value is JsonObject {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) && isJsonValue(value);
+}
 
 function assertSession(session: string): void {
   if (typeof session !== 'string' || session.length === 0) throw new TypeError('Некорректный ID сессии.');
@@ -113,6 +117,27 @@ async function latestSeq(events: IDBObjectStore, session: string): Promise<numbe
   return key[1];
 }
 
+function hasLegacyRawPurgeMarker(events: IDBObjectStore, session: string): Promise<boolean> {
+  const range = IDBKeyRange.bound([session, 'dropped', 0], [session, 'dropped', LAST_SEQ]);
+  return new Promise((resolve, reject) => {
+    const request = events.index(INDEXES.bySessionTypeSeq).openCursor(range, 'next');
+    request.addEventListener('error', () => reject(request.error), { once: true });
+    request.addEventListener('success', () => {
+      const cursor = request.result;
+      if (!cursor) {
+        resolve(false);
+        return;
+      }
+      const event = cursor.value as TraceEvent;
+      if (event.data.kind === 'vault.raw.purged') {
+        resolve(true);
+        return;
+      }
+      cursor.continue();
+    });
+  });
+}
+
 function newest(index: IDBIndex, range: IDBKeyRange, limit: number): Promise<TraceEvent[]> {
   if (!Number.isInteger(limit) || limit < 1 || limit > MAX_PAGE_SIZE) throw new RangeError('Некорректный предел чтения.');
   return new Promise((resolve, reject) => {
@@ -133,7 +158,9 @@ export function createEventLog(db: IDBDatabase, staged: StagedVault): EventLog {
     async append(items, options) {
       if (items.length === 0 && !options) return [];
       const checkpoint = options ? structuredClone(options.checkpoint) : undefined;
-      if (checkpoint !== undefined && !isJsonValue(checkpoint)) throw new TypeError('Некорректное состояние записи.');
+      if (checkpoint !== undefined && checkpoint !== null && !isJsonObject(checkpoint)) {
+        throw new TypeError('Некорректное состояние записи.');
+      }
       const snapshot = items.map(({ event, values = [] }) => {
         if (!isEventDraft(event)) throw new TypeError('Батч содержит некорректное событие.');
         return { event: structuredClone(event), values: [...values] };
@@ -145,6 +172,8 @@ export function createEventLog(db: IDBDatabase, staged: StagedVault): EventLog {
         const settings = tx.objectStore(STORES.settings);
         const encrypted = await requestResult(settings.get(ENCRYPTION_SETTING)) === true;
         const sequences = new Map<string, number>();
+        const purgedSessions = new Map<string, boolean>();
+        const purgedLosses = new Map<string, { count: number; position: EventPosition }>();
         const result: AppendReceipt[] = [];
 
         for (const { event, values } of snapshot) {
@@ -157,17 +186,43 @@ export function createEventLog(db: IDBDatabase, staged: StagedVault): EventLog {
           }
 
           const rawRows = collectVaultRows(event, values, staged);
-          for (const row of rawRows) {
-            if (encrypted && row.payload.mode === 'plain') {
-              throw new Error('Режим vault изменился. Подготовьте значения батча заново.');
+          let purged = purgedSessions.get(event.session);
+          if (rawRows.length && purged === undefined) {
+            const settingKey = RAW_PURGED_SESSION_PREFIX + event.session;
+            const state = await requestResult(settings.get(settingKey));
+            const isPurged = state === true || state === false
+              ? state : await hasLegacyRawPurgeMarker(events, event.session);
+            if (state !== true && state !== false) {
+              // Старые версии сохраняли только dropped marker, без отдельного tombstone.
+              await requestResult(settings.put(isPurged, settingKey));
             }
-            await requestResult(vault.add(row));
+            purged = isPurged;
+            purgedSessions.set(event.session, isPurged);
+          }
+          if (purged && rawRows.length) {
+            const loss = purgedLosses.get(event.session) ?? { count: 0, position: event };
+            loss.count += rawRows.length;
+            purgedLosses.set(event.session, loss);
+          } else {
+            for (const row of rawRows) {
+              if (encrypted && row.payload.mode === 'plain') {
+                throw new Error('Режим vault изменился. Подготовьте значения батча заново.');
+              }
+              await requestResult(vault.add(row));
+            }
           }
           const previous = sequences.get(event.session) ?? await latestSeq(events, event.session);
           const seq = nextSeq(previous);
           await requestResult(events.add({ ...event, seq }));
           sequences.set(event.session, seq);
           result.push({ id: event.id, seq, duplicate: false });
+        }
+        for (const [session, loss] of purgedLosses) {
+          const previous = sequences.get(session) ?? await latestSeq(events, session);
+          const marker = makeDroppedEvent(loss.position, { count: loss.count, kind: 'vault.raw.purged.late' });
+          const seq = nextSeq(previous);
+          await requestResult(events.add({ ...marker, seq }));
+          sequences.set(session, seq);
         }
         if (checkpoint !== undefined) await requestResult(settings.put(checkpoint, CHECKPOINT));
         return result;
@@ -217,9 +272,12 @@ export function createEventLog(db: IDBDatabase, staged: StagedVault): EventLog {
     },
 
     async checkpoint() {
-      return transaction(db, [STORES.settings], 'readonly', async (tx) =>
-        (await requestResult(tx.objectStore(STORES.settings).get(CHECKPOINT)) as JsonObject | undefined) ?? null,
-      );
+      return transaction(db, [STORES.settings], 'readonly', async (tx) => {
+        const value = await requestResult(tx.objectStore(STORES.settings).get(CHECKPOINT)) as unknown;
+        if (value === undefined || value === null) return null;
+        if (!isJsonObject(value)) throw new TypeError('Состояние записи повреждено.');
+        return value;
+      });
     },
   };
   return Object.freeze(log);
@@ -227,8 +285,10 @@ export function createEventLog(db: IDBDatabase, staged: StagedVault): EventLog {
 
 export async function purgeSessionRaw(db: IDBDatabase, session: string): Promise<number> {
   assertSession(session);
-  return transaction(db, [STORES.events, STORES.vault], 'readwrite', async (tx) => {
+  return transaction(db, [STORES.events, STORES.vault, STORES.settings], 'readwrite', async (tx) => {
     const vault = tx.objectStore(STORES.vault);
+    const settings = tx.objectStore(STORES.settings);
+    await requestResult(settings.put(true, RAW_PURGED_SESSION_PREFIX + session));
     const range = IDBKeyRange.bound([session, ''], [session, '\uffff']);
     const count = await requestResult(vault.count(range));
     if (count === 0) return 0;

@@ -1,6 +1,6 @@
 import type { JsonObject, TraceEvent } from '../schema/events.js';
 
-export function debuggerHar(events: readonly TraceEvent[]): JsonObject | null {
+export function debuggerHar(events: readonly TraceEvent[], creatorVersion: string): JsonObject | null {
   const entries = events.filter((event) => event.type === 'net' && event.data.kind === 'debugger')
     .map((event): JsonObject => {
       const { data } = event;
@@ -16,5 +16,5 @@ export function debuggerHar(events: readonly TraceEvent[]): JsonObject | null {
         cache: {}, timings: { send: 0, wait: time, receive: 0 }, _tracepack: { event: event.id, partial_timing: true },
       };
     });
-  return entries.length ? { log: { version: '1.2', creator: { name: 'Tracepack', version: '0.1.0' }, entries } } : null;
+  return entries.length ? { log: { version: '1.2', creator: { name: 'Tracepack', version: creatorVersion }, entries } } : null;
 }

@@ -7,8 +7,8 @@ import { redactEvent } from './redact.js';
 import { repairSchema } from './repair.js';
 import { debuggerHar } from './har.js';
 
-export const RULES_VERSION = 2;
-export type RulesVersion = 1 | 2;
+export const RULES_VERSION = 4;
+export type RulesVersion = 1 | 2 | 3 | 4;
 
 interface Step extends JsonObject {
   id: string;
@@ -24,6 +24,8 @@ interface Step extends JsonObject {
   value: string | null;
   effect: string;
   confirmations: string[];
+  execution?: 'observe';
+  action_ref?: string;
 }
 
 interface ValueEntry extends JsonObject {
@@ -58,15 +60,43 @@ const labels: Readonly<Record<string, string>> = {
   download: 'Проверьте загрузку', dialog: 'Обработайте диалог', 'drag.drop': 'Перетащите элемент', annotate: 'Метка',
 };
 
+function compareAttempt(a: TraceEvent, b: TraceEvent): number {
+  return a.take - b.take || (a.session < b.session ? -1 : a.session > b.session ? 1 : 0);
+}
+
 function ordered(input: readonly TraceEvent[]): TraceEvent[] {
   const events = input.map((event) => {
     if (!isTraceEvent(event)) throw new TypeError('Лог содержит неверный конверт события.');
     return redactEvent(event);
   });
-  events.sort((a, b) => a.take - b.take || (a.session < b.session ? -1 : a.session > b.session ? 1 : 0) || a.seq - b.seq);
+  events.sort((a, b) => compareAttempt(a, b) || a.seq - b.seq);
   if (new Set(events.map((event) => event.id)).size !== events.length) throw new Error('Лог содержит повторный ID.');
   if (new Set(events.map((event) => event.process)).size > 1) throw new Error('Попытки должны принадлежать одному процессу.');
   return events;
+}
+
+function stepOrder(events: readonly TraceEvent[]): TraceEvent[] {
+  const steps = events.filter((event) => Object.hasOwn(labels, event.type));
+  const navigation = new Map<string, { at: number; seq: number }>();
+  const routeKey = (event: TraceEvent): string => JSON.stringify([event.session, event.tab, event.frame, event.nav]);
+  for (const event of events) {
+    if (event.type === 'navigate' || event.type === 'session.start') {
+      navigation.set(routeKey(event), { at: event.ts, seq: event.seq });
+    }
+  }
+  // Часы webNavigation и страницы могут расходиться, а пакет действий приходит позже перехода.
+  // Переход начинается не позднее первого шага, снятого на его маршруте.
+  const positions = steps.map((event) => {
+    const boundary = navigation.get(routeKey(event));
+    if (boundary && event.type !== 'navigate') boundary.at = Math.min(boundary.at, event.ts);
+    return { event, boundary };
+  });
+  positions.sort((a, b) => compareAttempt(a.event, b.event)
+    || (a.event.type === 'navigate' ? a.boundary?.at ?? a.event.ts : a.event.ts)
+      - (b.event.type === 'navigate' ? b.boundary?.at ?? b.event.ts : b.event.ts)
+    || (a.boundary?.seq ?? a.event.seq) - (b.boundary?.seq ?? b.event.seq)
+    || Number(b.event.type === 'navigate') - Number(a.event.type === 'navigate') || a.event.seq - b.event.seq);
+  return positions.map(({ event }) => event);
 }
 
 function extractValues(events: readonly TraceEvent[]): ValueEntry[] {
@@ -178,6 +208,26 @@ function groupApi(events: readonly TraceEvent[], aliases: ReadonlyMap<string, St
   return [...grouped.values()];
 }
 
+function markObservedEnter(steps: readonly Step[], byId: ReadonlyMap<string, TraceEvent>, api: readonly ApiEntry[],
+  events: readonly TraceEvent[]): void {
+  const networkSteps = new Set(api.flatMap((item) => item.steps));
+  const mutations = new Set(api.filter((item) => item.effect === 'mutating').flatMap((item) => item.steps));
+  const stateSteps = new Set(events.filter((event) => event.type === 'state').map((event) => event.data.step));
+  for (let index = 1; index < steps.length; index += 1) {
+    const key = steps[index - 1]!;
+    const click = steps[index]!;
+    if (key.operation !== 'key' || key.subject !== null || key.effect !== 'unknown' || click.operation !== 'click'
+      || key.session !== click.session || key.tab !== click.tab || key.frame !== click.frame || key.nav !== click.nav
+      || networkSteps.has(key.id) || stateSteps.has(key.id) || !mutations.has(click.id) || !click.confirmations.length) continue;
+    const pressed = byId.get(key.id)!;
+    const clicked = byId.get(click.id)!;
+    if (pressed.data.key !== 'Enter' || clicked.ts - pressed.ts > 1200) continue;
+    // У старого Enter нет цели или своего результата. Изменяющий запрос привязан к подтверждённому клику.
+    key.execution = 'observe';
+    key.action_ref = click.id;
+  }
+}
+
 const markdown = (value: string): string => value.replace(/[\r\n\t]+/g, ' ').replace(/[\\<>[\]*_\u0060#|]/g, '\\$&').slice(0, 180);
 
 function recipe(steps: readonly Step[], byId: ReadonlyMap<string, TraceEvent>, starts: readonly TraceEvent[]): string {
@@ -185,6 +235,9 @@ function recipe(steps: readonly Step[], byId: ReadonlyMap<string, TraceEvent>, s
     'Для тестового хоста подставьте его origin, сохранив пути. Для значений без примера задайте входной параметр.',
     'Перед изменяющим шагом проверьте согласие на запуск. Поле triggered_by указывает на действие, уже вызвавшее отправку формы.',
   ];
+  if (steps.some((step) => step.execution === 'observe')) {
+    lines.push('Поле execution со значением observe обозначает наблюдение. Для изменения используйте шаг из action_ref один раз.');
+  }
   let session = '';
   for (const [index, step] of steps.entries()) {
     if (step.session !== session) {
@@ -195,6 +248,10 @@ function recipe(steps: readonly Step[], byId: ReadonlyMap<string, TraceEvent>, s
     const event = byId.get(step.id);
     const element = event?.data.element;
     const subject = isElementFingerprint(element) ? element.name || element.text || element.path : event?.data.url ?? event?.data.key ?? event?.data.text;
+    if (step.execution === 'observe') {
+      lines.push((index + 1) + '. Наблюдение «Enter». Для изменения используйте подтверждённое действие в следующем шаге.');
+      continue;
+    }
     lines.push((index + 1) + '. ' + labels[step.operation] + (typeof subject === 'string' && subject ? ' «' + markdown(subject) + '»' : '')
       + (step.effect === 'mutating' ? (step.confirmations.length ? ' · изменение подтверждено при записи' : ' · требуется подтверждение') : ''));
   }
@@ -202,16 +259,17 @@ function recipe(steps: readonly Step[], byId: ReadonlyMap<string, TraceEvent>, s
 }
 
 export function derive(log: readonly TraceEvent[], rulesVersion: RulesVersion = RULES_VERSION): TraceBundle {
-  if (rulesVersion !== 1 && rulesVersion !== 2) throw new RangeError('Неизвестная версия правил Tracepack.');
+  if (rulesVersion !== 1 && rulesVersion !== 2 && rulesVersion !== 3 && rulesVersion !== 4) throw new RangeError('Неизвестная версия правил Tracepack.');
   const allEvents = ordered(log);
   const events = allEvents.filter((event) => !['scroll', 'mousemove', 'pointermove'].includes(event.type));
   const byId = new Map(events.map((event) => [event.id, event]));
   const confirms = collectConfirmations(events);
-  const steps = createSteps(events, byId, confirms);
+  const steps = createSteps(rulesVersion >= 3 ? stepOrder(events) : events, byId, confirms);
   const aliases = new Map(steps.flatMap((step) => step.observations.map((event) => [event, step] as const)));
   const values = extractValues(events);
   const starts = events.filter((event) => event.type === 'session.start');
   const api = groupApi(events, aliases, confirms);
+  if (rulesVersion >= 4) markObservedEnter(steps, byId, api, events);
   const checks: JsonObject[] = [];
   const links: JsonObject[] = [];
   const dropped = new Map<string, number>();
@@ -241,8 +299,9 @@ export function derive(log: readonly TraceEvent[], rulesVersion: RulesVersion = 
       api: api.length, values: values.length, takes: sessions.length, by_type: Object.fromEntries(eventTypes) },
     dropped: Object.fromEntries(dropped),
   };
-  if (rulesVersion === 2) manifest.consumers = ['script', 'agent', 'hybrid', 'sop'];
-  const har = debuggerHar(events);
+  if (rulesVersion >= 2) manifest.consumers = ['script', 'agent', 'hybrid', 'sop'];
+  // Версия создателя HAR закреплена за версией правил экспорта.
+  const har = debuggerHar(events, rulesVersion >= 4 ? '0.1.1' : '0.1.0');
   const files: Record<string, string> = {
     'manifest.json': stableJson(manifest),
     'recipe.md': recipe(steps, byId, starts),

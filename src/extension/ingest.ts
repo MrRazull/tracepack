@@ -6,6 +6,7 @@ import { isElementFingerprint, isEventDraft, isJsonValue, isStateData, isUuidV7,
 import type { EventDraft, EventOrigin, JsonObject, JsonValue, TraceEvent } from '../schema/events.js';
 import { core, draft, save } from './recording.js';
 import type { Recording } from './recording.js';
+import { observationRoute } from './routes.js';
 import type { Route } from './routes.js';
 
 const actionTypes = new Set(['click', 'submit', 'input', 'select', 'key', 'clipboard.copy', 'clipboard.cut', 'clipboard.paste', 'drag.drop']);
@@ -146,12 +147,13 @@ export async function ingest(recording: Recording, route: Route, message: BatchM
     }
     const data = sanitizeMetadata(input.data) as JsonObject;
     const localUrl = safeUrl(input.url ?? route.url);
+    const observed = input.url === undefined ? route : await observationRoute(route, localUrl, input.ts);
     if (localUrl && input.type !== 'state' && input.type !== 'net') data.location = localUrl;
-    if (isElementFingerprint(data.element)) data.element.frame_chain = route.chain;
+    if (isElementFingerprint(data.element)) data.element.frame_chain = observed.chain;
     if (input.type === 'click' && isElementFingerprint(data.element)) {
       data.effect = effectText.test((data.element.name ?? '') + ' ' + (data.element.text ?? '')) ? 'mutating' : 'unknown';
     } else if (input.type === 'submit') data.effect = 'mutating';
-    const entry = draft(recording, route.placement, input.type, data, input.id, input.ts);
+    const entry = draft(recording, observed.placement, input.type, data, input.id, input.ts);
     const prepared: PreparedValue[] = [];
     let slots = true;
     for (const field of input.values ?? []) {
@@ -176,7 +178,7 @@ export async function ingest(recording: Recording, route: Route, message: BatchM
     if (entry.type === 'clipboard.paste' && isValueRef(entry.data.value) && entry.data.value.origin.kind === 'clipboard') {
       const from = entry.data.value.origin.from;
       if (from && typeof from.tab === 'number' && from.tab !== entry.tab && isUuidV7(from.event)) {
-        items.push({ event: draft(recording, route.placement, 'tab.link', { source_tab: from.tab, target_tab: entry.tab,
+        items.push({ event: draft(recording, observed.placement, 'tab.link', { source_tab: from.tab, target_tab: entry.tab,
           link_id: entry.id, relation: 'clipboard-transfer', source_event: from.event, target_event: entry.id }) });
       }
     }

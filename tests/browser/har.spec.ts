@@ -27,10 +27,12 @@ test('подключает HAR только явной командой и во�
     expect(await page.evaluate(async () => (await fetch('/api/suggestions?q=passive')).status)).toBe(200);
     await expect.poll(async () => (await read()).some((event) => event.type === 'net' && event.data.kind === 'fetch'), { timeout: 12_000 }).toBe(true);
     await extension.control('stop');
-    const api: unknown = JSON.parse(derive(await read()).files['api.json']!);
-    expect(api).toMatchObject({ har: { log: { version: '1.2', entries: [expect.objectContaining({
+    const entries = await read();
+    const api: unknown = JSON.parse(derive(entries).files['api.json']!);
+    expect(api).toMatchObject({ har: { log: { version: '1.2', creator: { name: 'Tracepack', version: '0.1.1' }, entries: [expect.objectContaining({
       request: expect.objectContaining({ method: 'GET', headers: [], cookies: [] }),
       response: expect.objectContaining({ status: 200, headers: [], cookies: [] }),
     })] } } });
+    expect(JSON.parse(derive(entries, 3).files['api.json']!)).toMatchObject({ har: { log: { creator: { version: '0.1.0' } } } });
   } finally { await extension.context.close(); await site.close(); }
 });
