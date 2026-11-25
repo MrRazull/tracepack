@@ -4,6 +4,8 @@ Tracepack записывает действия пользователя в вк
 
 ## Установка
 
+[Пошаговая инструкция по установке и обновлению](INSTALL.md)
+
 1. Скачайте и распакуйте установочный ZIP Tracepack из релиза. [Скачать последнюю сборку](https://github.com/MrRazull/tracepack/releases/latest)
 2. Откройте страницу расширений браузера. В Chrome это `chrome://extensions`, в Edge — `edge://extensions`, в Brave — `brave://extensions`.
 3. Включите режим разработчика, нажмите «Загрузить распакованное расширение» и выберите каталог с `manifest.json`.
