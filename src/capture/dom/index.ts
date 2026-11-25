@@ -1,0 +1,540 @@
+import { uuidv7 } from '../../core/ids.js';
+import type { ElementFingerprint, EventOrigin, JsonObject } from '../../schema/events.js';
+import type { DomCaptureOptions, LocalValue } from '../protocol.js';
+import { safeText } from '../privacy.js';
+import { safeUrl } from '../privacy.js';
+import { fingerprintReader } from './fingerprint.js';
+import {
+  createDropBag,
+  emitRecord,
+  eventElement,
+  isContentEditableElement,
+  isEditableElement,
+  makeLocalValue,
+  privacyTarget,
+  safeMetadataText,
+  shortOrigin,
+  type DropBag,
+} from './shared.js';
+import { diffState, takeStateSnapshot, type StateSnapshot } from './state.js';
+
+const STATE_SETTLE_MS = 180;
+const STATE_IDLE_TIMEOUT_MS = 1000;
+const MAX_PENDING_STATE = 8;
+
+interface BeforeInputInfo {
+  readonly inputType: string;
+  readonly data: string | null;
+  readonly isComposing: boolean;
+  readonly password: boolean;
+  readonly before: StateSnapshot;
+}
+
+interface PendingState {
+  actionId: string;
+  readonly target: Element | null;
+  readonly before: StateSnapshot;
+  readonly startedAt: number;
+  lastAt: number;
+  coalesced: number;
+  timer: ReturnType<typeof setTimeout> | null;
+  idleId: number | null;
+  fallback: ReturnType<typeof setTimeout> | null;
+}
+
+interface IdleDeadlineLike {
+  readonly didTimeout: boolean;
+  timeRemaining(): number;
+}
+
+function effectiveElement(element: Element | null): Element | null {
+  if (!element || !isContentEditableElement(element)) return element;
+  let host = element;
+  let parent = host.parentElement;
+  while (parent && isContentEditableElement(parent)) {
+    host = parent;
+    parent = host.parentElement;
+  }
+  return host;
+}
+
+function actionElement(event: Event): Element | null {
+  const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+  let fallback: Element | null = null;
+  for (const item of path) {
+    if (!(item instanceof Element)) continue;
+    fallback ??= item;
+    const tag = item.tagName.toLowerCase();
+    if (['a', 'button', 'input', 'select', 'textarea', 'summary'].includes(tag)
+      || ['button', 'link', 'menuitem', 'tab'].includes(item.getAttribute('role') ?? '')) return item;
+  }
+  return fallback ?? eventElement(event);
+}
+
+function inputTypeOf(event: Event): string {
+  const inputEvent = event as InputEvent;
+  return safeMetadataText(typeof inputEvent.inputType === 'string' ? inputEvent.inputType : '', 64) ?? 'unknown';
+}
+
+function readEditableValue(element: Element): string {
+  const tag = element.tagName.toLowerCase();
+  if (tag === 'input') return (element as HTMLInputElement).value;
+  if (tag === 'textarea') return (element as HTMLTextAreaElement).value;
+  if (isContentEditableElement(element)) return element.textContent ?? '';
+  return '';
+}
+
+function fieldOrigin(event: Event, inputType: string): EventOrigin {
+  if (inputType.startsWith('insertFromPaste')) return shortOrigin('clipboard');
+  if (event.isTrusted === false) return shortOrigin('unknown');
+  if (inputType === 'insertReplacementText') return shortOrigin('autofill');
+  return shortOrigin('typed');
+}
+
+function selectedText(element: Element, password: boolean): string {
+  if (password) return '';
+  const tag = element.tagName.toLowerCase();
+  if (tag === 'input' || tag === 'textarea') {
+    const field = element as HTMLInputElement | HTMLTextAreaElement;
+    const start = field.selectionStart;
+    const end = field.selectionEnd;
+    return start !== null && end !== null ? field.value.slice(start, end) : '';
+  }
+  return element.ownerDocument.defaultView?.getSelection()?.toString() ?? '';
+}
+
+function fileList(input: FileList | null): File[] {
+  if (!input) return [];
+  const files: File[] = [];
+  for (let index = 0; index < Math.min(input.length, 20); index += 1) {
+    const file = input.item(index);
+    if (file) files.push(file);
+  }
+  return files;
+}
+
+function addFileValues(
+  files: File[],
+  data: JsonObject,
+  dropped: DropBag,
+  element: Element,
+): LocalValue[] {
+  const privacy = privacyTarget(element);
+  const values: LocalValue[] = [];
+  const fileData = files.map((file, index) => {
+    const cleanedName = safeText(file.name, 96);
+    const nameIsSafe = cleanedName !== '[redacted]' && file.name.length <= 96;
+    values.push(makeLocalValue({
+      raw: file.name,
+      path: ['files', String(index), 'name'],
+      origin: shortOrigin('typed'),
+      context: { surface: 'field', name: 'file_name' },
+      ...(!nameIsSafe ? { retainRaw: false } : {}),
+    }, dropped));
+    if (!nameIsSafe) dropped.add('privacy.metadata');
+    return {
+      name: null,
+      size: Number.isFinite(file.size) ? Math.max(0, file.size) : 0,
+      type: safeMetadataText(file.type, 96, dropped),
+      last_modified: Number.isFinite(file.lastModified) ? Math.max(0, file.lastModified) : 0,
+    };
+  });
+  data.files = fileData;
+  if (privacy.password) data.privacy = { password: true };
+  return values;
+}
+
+function safeSelectionOrigin(): EventOrigin {
+  return shortOrigin('select');
+}
+
+/** Подключает пассивный DOM захват в isolated world и возвращает функцию очистки. */
+export function startDomCapture(options: DomCaptureOptions): () => void {
+  if (typeof document === 'undefined') return () => undefined;
+  const doc = document;
+  let active = true;
+  const beforeInputs = new WeakMap<Element, BeforeInputInfo>();
+  const fingerprints = fingerprintReader(doc, options);
+  const pendingStates = new Set<PendingState>();
+  const inputStates = new WeakMap<Element, PendingState>();
+  const cleanup: Array<() => void> = [];
+
+  const emitDropped = (count: number, kind: string): void => {
+    if (count <= 0) return;
+    options.emit({ id: uuidv7(), ts: Date.now(), type: 'dropped', data: { count, kind } });
+  };
+
+  const emitState = (pending: PendingState): void => {
+    if (!active) return;
+    const dropped = createDropBag(options.emit);
+    const after = takeStateSnapshot(doc, pending.target, dropped);
+    const elapsed = Date.now() - pending.lastAt;
+    const data = diffState(pending.actionId, pending.before, after, elapsed, dropped);
+    emitRecord(options, 'state', data as unknown as JsonObject);
+    if (pending.coalesced) dropped.add('state.coalesced', pending.coalesced);
+    dropped.flush();
+  };
+
+  const settleState = (pending: PendingState): void => {
+    if (!active) return;
+    pendingStates.delete(pending);
+    if (pending.target && inputStates.get(pending.target) === pending) inputStates.delete(pending.target);
+    pending.timer = null;
+    pending.idleId = null;
+    pending.fallback = null;
+    emitState(pending);
+  };
+
+  const cancelState = (pending: PendingState): void => {
+    if (pending.timer !== null) clearTimeout(pending.timer);
+    if (pending.fallback !== null) clearTimeout(pending.fallback);
+    if (pending.idleId !== null) doc.defaultView?.cancelIdleCallback?.(pending.idleId);
+    pending.timer = null;
+    pending.idleId = null;
+    pending.fallback = null;
+  };
+
+  const armState = (pending: PendingState): void => {
+    pending.timer = setTimeout(() => {
+      pending.timer = null;
+      if (!active) return;
+      const win = doc.defaultView;
+      if (win?.requestIdleCallback) {
+        pending.idleId = win.requestIdleCallback(() => settleState(pending), { timeout: STATE_IDLE_TIMEOUT_MS });
+      } else {
+        pending.fallback = setTimeout(() => settleState(pending), 0);
+      }
+    }, STATE_SETTLE_MS);
+  };
+
+  const scheduleState = (actionId: string, target: Element | null, before: StateSnapshot, input = false): void => {
+    const now = Date.now();
+    const prior = input && target ? inputStates.get(target) : undefined;
+    if (prior && now - prior.startedAt < 800) {
+      cancelState(prior);
+      prior.actionId = actionId;
+      prior.lastAt = now;
+      prior.coalesced += 1;
+      armState(prior);
+      return;
+    }
+    if (pendingStates.size >= MAX_PENDING_STATE) {
+      emitDropped(1, 'state.skipped');
+      return;
+    }
+    const pending: PendingState = { actionId, target, before, startedAt: now, lastAt: now, coalesced: 0, timer: null, idleId: null, fallback: null };
+    pendingStates.add(pending);
+    if (input && target) inputStates.set(target, pending);
+    armState(pending);
+  };
+
+  const snapshotBefore = (target: Element | null, dropped: DropBag): StateSnapshot => takeStateSnapshot(doc, target, dropped);
+  const inputBaseline = (target: Element, dropped: DropBag): StateSnapshot => {
+    const prior = inputStates.get(target);
+    return prior && Date.now() - prior.startedAt < 800 ? prior.before : snapshotBefore(target, dropped);
+  };
+
+  const addListener = (type: string, handler: (event: Event) => void): void => {
+    const listener: EventListener = (event) => {
+      const started = performance.now();
+      try {
+        if (active) handler(event);
+      } catch {
+        emitDropped(1, 'capture.handler-error');
+      } finally {
+        try {
+          options.onHandler(Math.max(0, performance.now() - started));
+        } catch {
+          // Сбой измерителя не должен прерывать действие страницы.
+        }
+      }
+    };
+    doc.addEventListener(type, listener, { capture: true, passive: true });
+    cleanup.push(() => doc.removeEventListener(type, listener, true));
+  };
+
+  addListener('click', (event) => {
+    const target = actionElement(event) ?? doc.activeElement ?? doc.documentElement;
+    const dropped = createDropBag(options.emit);
+    const before = snapshotBefore(target, dropped);
+    const data: JsonObject = { button: (event as MouseEvent).button, detail: (event as MouseEvent).detail };
+    if (target) data.element = fingerprints.read(target, dropped);
+    const id = emitRecord(options, 'click', data, undefined);
+    dropped.flush();
+    scheduleState(id, target, before);
+  });
+
+  addListener('beforeinput', (event) => {
+    const target = effectiveElement(eventElement(event));
+    if (!target || !isEditableElement(target)) return;
+    const dropped = createDropBag(options.emit);
+    const privacy = privacyTarget(target);
+    const before = inputBaseline(target, dropped);
+    const inputEvent = event as InputEvent;
+    let data: string | null = null;
+    if (privacy.password) {
+      dropped.add('privacy.password');
+    } else if (typeof inputEvent.data === 'string') {
+      data = inputEvent.data;
+    }
+    const info: BeforeInputInfo = {
+      inputType: inputTypeOf(event),
+      data,
+      isComposing: Boolean(inputEvent.isComposing),
+      password: privacy.password,
+      before,
+    };
+    beforeInputs.set(target, info);
+    dropped.flush();
+  });
+
+  addListener('input', (event) => {
+    const target = effectiveElement(eventElement(event));
+    if (!target || !isEditableElement(target)) return;
+    const tag = target.tagName.toLowerCase();
+    if (tag === 'select' || (tag === 'input' && (target as HTMLInputElement).type.toLowerCase() === 'file')) return;
+    const dropped = createDropBag(options.emit);
+    const privacy = privacyTarget(target);
+    const cached = beforeInputs.get(target);
+    beforeInputs.delete(target);
+    const inputType = cached?.inputType ?? inputTypeOf(event);
+    const values: LocalValue[] = [];
+    const data: JsonObject = {
+      value: null,
+      inputType,
+      beforeinput: cached ? { inputType: cached.inputType, data: null, isComposing: cached.isComposing } : { inputType, data: null, isComposing: (event as InputEvent).isComposing ?? false },
+    };
+    if (privacy.password) {
+      data.privacy = { password: true };
+      values.push(makeLocalValue({ raw: '', path: ['value'], origin: fieldOrigin(event, inputType), context: privacy.context, retainRaw: false }, dropped));
+      dropped.add('privacy.password');
+      if (cached?.password) dropped.add('privacy.password');
+    } else {
+      const raw = readEditableValue(target);
+      values.push(makeLocalValue({ raw, path: ['value'], origin: fieldOrigin(event, inputType), context: privacy.context }, dropped));
+      if (cached?.data !== null && cached?.data !== undefined) {
+        values.push(makeLocalValue({ raw: cached.data, path: ['beforeinput', 'data'], origin: fieldOrigin(event, inputType), context: { ...privacy.context, inputType } }, dropped));
+      }
+    }
+    const before = cached?.before ?? inputBaseline(target, dropped);
+    if (target) data.element = fingerprints.read(target, dropped);
+    const id = emitRecord(options, 'input', data, values);
+    dropped.flush();
+    scheduleState(id, target, before, true);
+  });
+
+  addListener('change', (event) => {
+    const target = eventElement(event);
+    if (!target || target.tagName.toLowerCase() !== 'select') return;
+    const dropped = createDropBag(options.emit);
+    const before = snapshotBefore(target, dropped);
+    const privacy = privacyTarget(target);
+    const values: LocalValue[] = [];
+    const data: JsonObject = { value: null, selected_count: 0 };
+    if (privacy.password) {
+      data.privacy = { password: true };
+      values.push(makeLocalValue({ raw: '', path: ['value'], origin: shortOrigin('select'), context: privacy.context, retainRaw: false }, dropped));
+      dropped.add('privacy.password');
+    } else {
+      const select = target as HTMLSelectElement;
+      const selected = Array.from(select.selectedOptions).slice(0, 50).map((option) => option.value);
+      data.selected_count = selected.length;
+      values.push(makeLocalValue({ raw: selected.join('\n'), path: ['value'], origin: shortOrigin('select'), context: privacy.context }, dropped));
+      if (select.selectedOptions.length > selected.length) dropped.add('select.truncated', select.selectedOptions.length - selected.length);
+    }
+    data.element = fingerprints.read(target, dropped);
+    const id = emitRecord(options, 'select', data, values);
+    dropped.flush();
+    scheduleState(id, target, before);
+  });
+
+  addListener('select', (event) => {
+    const target = effectiveElement(eventElement(event));
+    if (!target || !isEditableElement(target) || target.tagName.toLowerCase() === 'select') return;
+    const dropped = createDropBag(options.emit);
+    const privacy = privacyTarget(target);
+    const raw = selectedText(target, privacy.password);
+    const values = [makeLocalValue({ raw, path: ['value'], origin: safeSelectionOrigin(), context: privacy.context, ...(privacy.password ? { retainRaw: false } : {}) }, dropped)];
+    const data: JsonObject = { value: null, selection: { length: raw.length } };
+    if (privacy.password) {
+      data.privacy = { password: true };
+      dropped.add('privacy.password');
+    }
+    data.element = fingerprints.read(target, dropped);
+    emitRecord(options, 'select', data, values);
+    dropped.flush();
+  });
+
+  addListener('keydown', (event) => {
+    const keyEvent = event as KeyboardEvent;
+    let target = actionElement(event);
+    if (!target || ['html', 'body'].includes(target.tagName.toLowerCase())) target = doc.activeElement;
+    const dropped = createDropBag(options.emit);
+    const schedule = ['Enter', ' ', 'Tab', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown'].includes(keyEvent.key);
+    const before = schedule ? snapshotBefore(target, dropped) : null;
+    const privacy = target ? privacyTarget(target) : null;
+    const key = privacy?.password ? '[redacted]' : (safeText(keyEvent.key, 32) || 'Unidentified');
+    const code = privacy?.password ? '[redacted]' : (safeText(keyEvent.code, 32) || '');
+    const data: JsonObject = {
+      key,
+      code,
+      alt: keyEvent.altKey,
+      ctrl: keyEvent.ctrlKey,
+      meta: keyEvent.metaKey,
+      shift: keyEvent.shiftKey,
+      repeat: keyEvent.repeat,
+      location: keyEvent.location,
+      isComposing: keyEvent.isComposing,
+    };
+    if (privacy?.password) data.privacy = { password: true };
+    if (target) data.element = fingerprints.read(target, dropped);
+    const id = emitRecord(options, 'key', data, undefined);
+    dropped.flush();
+    if (before) scheduleState(id, target, before);
+  });
+
+  addListener('submit', (event) => {
+    const target = eventElement(event);
+    if (!target) return;
+    const dropped = createDropBag(options.emit);
+    const before = snapshotBefore(target, dropped);
+    const form = target as HTMLFormElement;
+    const url = safeUrl(form.action, form.ownerDocument.baseURI);
+    if (form.action && !url) dropped.add('privacy.url');
+    const data: JsonObject = {
+      method: safeMetadataText(form.method, 16, dropped) ?? 'get',
+      action: url.length > 384 ? url.slice(0, 384) : url,
+    };
+    if (url.length > 384) dropped.add('metadata.truncated');
+    if (target) data.element = fingerprints.read(target, dropped);
+    const id = emitRecord(options, 'submit', data, undefined);
+    dropped.flush();
+    scheduleState(id, target, before);
+  });
+
+  addListener('copy', (event) => handleClipboard(event, 'clipboard.copy'));
+  addListener('cut', (event) => handleClipboard(event, 'clipboard.cut'));
+  addListener('paste', (event) => handleClipboard(event, 'clipboard.paste'));
+
+  function handleClipboard(event: Event, type: 'clipboard.copy' | 'clipboard.cut' | 'clipboard.paste'): void {
+    let target = eventElement(event);
+    if (!target || ['html', 'body'].includes(target.tagName.toLowerCase())) target = doc.activeElement;
+    const dropped = createDropBag(options.emit);
+    const before = snapshotBefore(target, dropped);
+    const privacy = target ? privacyTarget(target) : null;
+    let raw = '';
+    if (privacy?.password) {
+      dropped.add('privacy.password');
+    } else if (type === 'clipboard.paste') {
+      try {
+        raw = (event as ClipboardEvent).clipboardData?.getData('text/plain') ?? '';
+      } catch {
+        dropped.add('clipboard.unavailable');
+      }
+    } else if (target) {
+      raw = selectedText(target, false);
+      if (!raw) raw = target.ownerDocument.defaultView?.getSelection()?.toString() ?? '';
+    }
+    const values = [makeLocalValue({
+      raw,
+      path: ['value'],
+      origin: shortOrigin('clipboard'),
+      context: { ...privacy?.context, surface: 'clipboard' },
+      ...(privacy?.password ? { retainRaw: false } : {}),
+    }, dropped)];
+    const data: JsonObject = { value: null };
+    if (privacy?.password) data.privacy = { password: true };
+    if (target) data.element = fingerprints.read(target, dropped);
+    const id = emitRecord(options, type, data, values);
+    dropped.flush();
+    scheduleState(id, target, before);
+  }
+
+  const handleComposition = (event: Event, phase: 'start' | 'update' | 'end'): void => {
+    const target = effectiveElement(eventElement(event));
+    if (!target || !isEditableElement(target)) return;
+    const dropped = createDropBag(options.emit);
+    const before = snapshotBefore(target, dropped);
+    const privacy = privacyTarget(target);
+    const compositionEvent = event as CompositionEvent;
+    const values: LocalValue[] = [];
+    const data: JsonObject = { phase, data: null, isComposing: phase !== 'end' };
+    if (privacy.password) {
+      data.privacy = { password: true };
+      dropped.add('privacy.password');
+    } else if (compositionEvent.data) {
+      values.push(makeLocalValue({ raw: compositionEvent.data, path: ['data'], origin: shortOrigin('typed'), context: privacy.context }, dropped));
+    }
+    if (target) data.element = fingerprints.read(target, dropped);
+    const id = emitRecord(options, 'composition', data, values);
+    dropped.flush();
+    scheduleState(id, target, before);
+  };
+
+  addListener('compositionstart', (event) => handleComposition(event, 'start'));
+  addListener('compositionupdate', (event) => handleComposition(event, 'update'));
+  addListener('compositionend', (event) => handleComposition(event, 'end'));
+
+  const handleUpload = (element: Element, files: File[], prior?: { before: StateSnapshot; fingerprint: ElementFingerprint }): void => {
+    const dropped = createDropBag(options.emit);
+    const before = prior?.before ?? snapshotBefore(element, dropped);
+    const data: JsonObject = { files: [], element: prior?.fingerprint ?? fingerprints.read(element, dropped) };
+    const values = addFileValues(files.slice(0, 20), data, dropped, element);
+    if (files.length > 20) dropped.add('upload.truncated', files.length - 20);
+    const id = emitRecord(options, 'upload', data, values);
+    dropped.flush();
+    scheduleState(id, element, before);
+  };
+
+  addListener('change', (event) => {
+    const target = eventElement(event);
+    if (target?.tagName.toLowerCase() === 'input' && (target as HTMLInputElement).type.toLowerCase() === 'file') {
+      handleUpload(target, fileList((target as HTMLInputElement).files));
+    }
+  });
+
+  addListener('dragstart', (event) => {
+    const target = actionElement(event);
+    if (!target) return;
+    const dropped = createDropBag(options.emit);
+    const before = snapshotBefore(target, dropped);
+    const transfer = (event as DragEvent).dataTransfer;
+    const types = transfer ? Array.from(transfer.types).slice(0, 12).map((type) => safeMetadataText(type, 48, dropped)).filter((type): type is string => Boolean(type)) : [];
+    const data: JsonObject = { phase: 'start', transfer_types: types };
+    data.element = fingerprints.read(target, dropped);
+    const id = emitRecord(options, 'drag.drop', data, undefined);
+    dropped.flush();
+    scheduleState(id, target, before);
+  });
+
+  addListener('drop', (event) => {
+    const target = actionElement(event);
+    if (!target) return;
+    const dropped = createDropBag(options.emit);
+    const before = snapshotBefore(target, dropped);
+    const transfer = (event as DragEvent).dataTransfer;
+    const types = transfer ? Array.from(transfer.types).slice(0, 12).map((type) => safeMetadataText(type, 48, dropped)).filter((type): type is string => Boolean(type)) : [];
+    const data: JsonObject = { phase: 'drop', transfer_types: types };
+    const fingerprint = fingerprints.read(target, dropped);
+    data.element = fingerprint;
+    const id = emitRecord(options, 'drag.drop', data, undefined);
+    dropped.flush();
+    scheduleState(id, target, before);
+    const files = fileList(transfer?.files ?? null);
+    if (files.length > 0) handleUpload(target, files, { before, fingerprint });
+  });
+
+  return () => {
+    if (!active) return;
+    active = false;
+    for (const remove of cleanup) remove();
+    fingerprints.close();
+    let skipped = 0;
+    for (const pending of pendingStates) {
+      cancelState(pending);
+      skipped += pending.coalesced + 1;
+    }
+    if (skipped > 0) emitDropped(skipped, 'state.skipped');
+    pendingStates.clear();
+  };
+}

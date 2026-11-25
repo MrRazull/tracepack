@@ -1,0 +1,444 @@
+[
+  {
+    "v": 1,
+    "id": "019b2dcd-aae0-700c-800c-00000000000c",
+    "seq": 0,
+    "ts": 1766000012000,
+    "session": "s_spa_01",
+    "process": "p_browser_02",
+    "take": 1,
+    "tab": 3,
+    "window": 1,
+    "frame": "f0",
+    "nav": "n_order",
+    "surface": "browser",
+    "type": "session.start",
+    "data": {
+      "goal": "Создать заявку на указанного клиента и артикул",
+      "preconditions": []
+    },
+    "dropped": null
+  },
+  {
+    "v": 1,
+    "id": "019b2dcd-aec8-700d-800d-00000000000d",
+    "seq": 1,
+    "ts": 1766000013000,
+    "session": "s_spa_01",
+    "process": "p_browser_02",
+    "take": 1,
+    "tab": 3,
+    "window": 1,
+    "frame": "f0",
+    "nav": "n_order",
+    "surface": "browser",
+    "type": "navigate",
+    "data": {
+      "url": "https://tracepack.test/spa-api.html",
+      "cause": "user"
+    },
+    "dropped": null
+  },
+  {
+    "v": 1,
+    "id": "019b2dcd-b698-700f-800f-00000000000f",
+    "seq": 2,
+    "ts": 1766000015000,
+    "session": "s_spa_01",
+    "process": "p_browser_02",
+    "take": 1,
+    "tab": 3,
+    "window": 1,
+    "frame": "f0",
+    "nav": "n_order",
+    "surface": "browser",
+    "type": "input",
+    "data": {
+      "inputType": "insertCompositionText",
+      "value": {
+        "raw_ref": null,
+        "hash": "hmac:3333333333333333333333333333333333333333333333333333333333333333",
+        "class": "plain",
+        "len": 11,
+        "origin": {
+          "kind": "typed"
+        },
+        "example": "CUSTOMER-27"
+      },
+      "beforeinput": {
+        "inputType": "insertCompositionText",
+        "data": {
+          "raw_ref": null,
+          "hash": "hmac:3333333333333333333333333333333333333333333333333333333333333333",
+          "class": "plain",
+          "len": 11,
+          "origin": {
+            "kind": "typed"
+          }
+        },
+        "isComposing": true
+      },
+      "composition": {
+        "phase": "update",
+        "data": {
+          "raw_ref": null,
+          "hash": "hmac:3333333333333333333333333333333333333333333333333333333333333333",
+          "class": "plain",
+          "len": 11,
+          "origin": {
+            "kind": "typed"
+          }
+        },
+        "isComposing": true
+      },
+      "element": {
+        "tag": "input",
+        "role": "textbox",
+        "name": "Клиент",
+        "text": null,
+        "attrs": {
+          "id": "customer-id"
+        },
+        "path": "html > body > form#order > input#customer-id",
+        "anchors": [
+          {
+            "kind": "id",
+            "sig": "customer-id"
+          }
+        ],
+        "shadow": [],
+        "frame_chain": [],
+        "rect": [
+          32,
+          48,
+          240,
+          36
+        ],
+        "neighbors": {
+          "label": "Клиент",
+          "prev_text": null
+        },
+        "candidates": [
+          {
+            "kind": "css",
+            "sel": "#customer-id",
+            "matches": 1
+          }
+        ],
+        "fp": "sha1:4123456789abcdef0123456789abcdef01234567"
+      }
+    },
+    "dropped": null
+  },
+  {
+    "v": 1,
+    "id": "019b2dcd-ba80-7010-8010-000000000010",
+    "seq": 3,
+    "ts": 1766000016000,
+    "session": "s_spa_01",
+    "process": "p_browser_02",
+    "take": 1,
+    "tab": 3,
+    "window": 1,
+    "frame": "f0",
+    "nav": "n_order",
+    "surface": "browser",
+    "type": "input",
+    "data": {
+      "inputType": "insertText",
+      "value": {
+        "raw_ref": null,
+        "hash": "hmac:4444444444444444444444444444444444444444444444444444444444444444",
+        "class": "plain",
+        "len": 6,
+        "origin": {
+          "kind": "typed"
+        },
+        "example": "SKU-42"
+      },
+      "beforeinput": {
+        "inputType": "insertText",
+        "data": {
+          "raw_ref": null,
+          "hash": "hmac:4444444444444444444444444444444444444444444444444444444444444444",
+          "class": "plain",
+          "len": 6,
+          "origin": {
+            "kind": "typed"
+          }
+        },
+        "isComposing": false
+      },
+      "composition": {
+        "phase": "end",
+        "data": {
+          "raw_ref": null,
+          "hash": "hmac:4444444444444444444444444444444444444444444444444444444444444444",
+          "class": "plain",
+          "len": 6,
+          "origin": {
+            "kind": "typed"
+          }
+        },
+        "isComposing": false
+      },
+      "element": {
+        "tag": "input",
+        "role": "textbox",
+        "name": "Артикул",
+        "text": null,
+        "attrs": {
+          "id": "sku"
+        },
+        "path": "html > body > form#order > input#sku",
+        "anchors": [
+          {
+            "kind": "id",
+            "sig": "sku"
+          }
+        ],
+        "shadow": [],
+        "frame_chain": [],
+        "rect": [
+          32,
+          100,
+          240,
+          36
+        ],
+        "neighbors": {
+          "label": "Артикул",
+          "prev_text": "Customer ID"
+        },
+        "candidates": [
+          {
+            "kind": "css",
+            "sel": "#sku",
+            "matches": 1
+          }
+        ],
+        "fp": "sha1:5123456789abcdef1123456789abcdef01234567"
+      }
+    },
+    "dropped": null
+  },
+  {
+    "v": 1,
+    "id": "019b2dcd-be68-7011-8011-000000000011",
+    "seq": 4,
+    "ts": 1766000017000,
+    "session": "s_spa_01",
+    "process": "p_browser_02",
+    "take": 1,
+    "tab": 3,
+    "window": 1,
+    "frame": "f0",
+    "nav": "n_order",
+    "surface": "browser",
+    "type": "key",
+    "data": {
+      "key": "Enter",
+      "code": "Enter",
+      "repeat": false
+    },
+    "dropped": null
+  },
+  {
+    "v": 1,
+    "id": "019b2dcd-c250-7012-8012-000000000012",
+    "seq": 5,
+    "ts": 1766000018000,
+    "session": "s_spa_01",
+    "process": "p_browser_02",
+    "take": 1,
+    "tab": 3,
+    "window": 1,
+    "frame": "f0",
+    "nav": "n_order",
+    "surface": "browser",
+    "type": "click",
+    "data": {
+      "element": {
+        "tag": "button",
+        "role": "button",
+        "name": "Создать заявку",
+        "text": "Создать заявку",
+        "attrs": {
+          "id": "create-order"
+        },
+        "path": "html > body > form#order > button#create-order",
+        "anchors": [
+          {
+            "kind": "id",
+            "sig": "create-order"
+          }
+        ],
+        "shadow": [],
+        "frame_chain": [],
+        "rect": [
+          32,
+          160,
+          140,
+          32
+        ],
+        "neighbors": {
+          "label": null,
+          "prev_text": "SKU"
+        },
+        "candidates": [
+          {
+            "kind": "css",
+            "sel": "#create-order",
+            "matches": 1
+          }
+        ],
+        "fp": "sha1:6123456789abcdef0123456789abcdef01234567"
+      }
+    },
+    "dropped": null
+  },
+  {
+    "v": 1,
+    "id": "019b2dcd-c638-7013-8013-000000000013",
+    "seq": 6,
+    "ts": 1766000019000,
+    "session": "s_spa_01",
+    "process": "p_browser_02",
+    "take": 1,
+    "tab": 3,
+    "window": 1,
+    "frame": "f0",
+    "nav": "n_order",
+    "surface": "browser",
+    "type": "net",
+    "data": {
+      "kind": "fetch",
+      "method": "POST",
+      "url": "https://tracepack.test/api/orders",
+      "status": 201,
+      "dur_ms": 43,
+      "req_shape": [
+        "customerId",
+        "items[].sku"
+      ],
+      "res_shape": {
+        "id": "string",
+        "status": "string"
+      },
+      "body_ref": null,
+      "initiator": {
+        "event": "019b2dcd-c250-7012-8012-000000000012",
+        "window_ms": 250
+      },
+      "effect": "mutating"
+    },
+    "dropped": null
+  },
+  {
+    "v": 1,
+    "id": "019b2dcd-c82c-7000-8000-000000000024",
+    "seq": 7,
+    "ts": 1766000019500,
+    "session": "s_spa_01",
+    "process": "p_browser_02",
+    "take": 1,
+    "tab": 3,
+    "window": 1,
+    "frame": "f0",
+    "nav": "n_order_created",
+    "surface": "browser",
+    "type": "navigate",
+    "data": {
+      "url": "https://tracepack.test/spa-api.html?order=ORD-001",
+      "from": "https://tracepack.test/spa-api.html",
+      "cause": "history.pushState"
+    },
+    "dropped": null
+  },
+  {
+    "v": 1,
+    "id": "019b2dcd-ca20-7014-8014-000000000014",
+    "seq": 8,
+    "ts": 1766000020000,
+    "session": "s_spa_01",
+    "process": "p_browser_02",
+    "take": 1,
+    "tab": 3,
+    "window": 1,
+    "frame": "f0",
+    "nav": "n_order_created",
+    "surface": "browser",
+    "type": "state",
+    "data": {
+      "step": "019b2dcd-c250-7012-8012-000000000012",
+      "url_before": "https://tracepack.test/spa-api.html",
+      "url_after": "https://tracepack.test/spa-api.html?order=ORD-001",
+      "appeared": [],
+      "disappeared": [],
+      "changed": [
+        {
+          "sig": "#order-status",
+          "before": "",
+          "after": "Заявка создана · ORD-001"
+        }
+      ],
+      "settled_ms": 120,
+      "net_refs": [
+        "019b2dcd-c638-7013-8013-000000000013"
+      ],
+      "truncated": false
+    },
+    "dropped": null
+  },
+  {
+    "v": 1,
+    "id": "019b2dcd-ce08-7015-8015-000000000015",
+    "seq": 9,
+    "ts": 1766000021000,
+    "session": "s_spa_01",
+    "process": "p_browser_02",
+    "take": 1,
+    "tab": 3,
+    "window": 1,
+    "frame": "f0",
+    "nav": "n_order_created",
+    "surface": "browser",
+    "type": "effect.confirm",
+    "data": {
+      "effect": "order.created",
+      "event": "019b2dcd-c638-7013-8013-000000000013",
+      "value": {
+        "raw_ref": null,
+        "hash": "hmac:5555555555555555555555555555555555555555555555555555555555555555",
+        "class": "plain",
+        "len": 7,
+        "origin": {
+          "kind": "api",
+          "from": {
+            "event": "019b2dcd-c638-7013-8013-000000000013",
+            "path": "$.response.status"
+          }
+        }
+      }
+    },
+    "dropped": null
+  },
+  {
+    "v": 1,
+    "id": "019b2dcd-d1f0-7000-8000-0000000000fe",
+    "seq": 10,
+    "ts": 1766000022000,
+    "session": "s_spa_01",
+    "process": "p_browser_02",
+    "take": 1,
+    "tab": 3,
+    "window": 1,
+    "frame": "f0",
+    "nav": "n_order_created",
+    "surface": "browser",
+    "type": "session.stop",
+    "data": {
+      "reason": "user"
+    },
+    "dropped": null
+  }
+]

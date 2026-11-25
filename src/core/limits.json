@@ -1,0 +1,14 @@
+{
+  "ramBytes": 40000000,
+  "cpuFraction": 0.01,
+  "handlerMs": 16,
+  "sustainedHandlerMs": 5000,
+  "queueEvents": 5000,
+  "distributionBytes": 5000000,
+  "bundleBytesPer100Steps": 300000,
+  "stateBytes": 2048,
+  "stateAnchors": 15,
+  "repairBytes": 2048,
+  "screenshotMaxSidePx": 1280,
+  "bodyBytes": 16384
+}

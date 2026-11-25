@@ -1,0 +1,191 @@
+import { CAPTURE_LIMITS } from '../core/budget.js';
+import { uuidv7 } from '../core/ids.js';
+import { classifyValue } from '../core/privacy.js';
+import type { JsonObject, JsonValue } from '../schema/events.js';
+import { isCredentialKey, safeText, safeUrl } from './privacy.js';
+import type { LocalRecord, LocalValue } from './protocol.js';
+
+export interface WireBody {
+  text: string | null;
+  type: string;
+  truncated: boolean;
+}
+
+export interface WireNetwork {
+  kind: 'fetch' | 'xhr' | 'debugger';
+  method: string;
+  url: string;
+  status: number | null;
+  started: number;
+  duration: number;
+  request: WireBody | null;
+  response: WireBody | null;
+  losses: string[];
+}
+
+interface BodyShape {
+  paths: string[];
+  shape: JsonObject;
+  text: string | null;
+  leaves: { path: string; raw: string }[];
+  truncated: boolean;
+}
+
+const encoder = new TextEncoder();
+const bodyCap = CAPTURE_LIMITS.bodyBytes;
+
+export const isTextBody = (type: string): boolean => /(?:json|x-www-form-urlencoded|^text\/plain\b)/i.test(type);
+
+export function textBody(text: string, type: string): WireBody {
+  const truncated = text.length > bodyCap || encoder.encode(text).byteLength > bodyCap;
+  return { text: truncated ? null : text, type, truncated };
+}
+
+export async function streamBody(stream: ReadableStream<Uint8Array> | null, type: string, signal?: AbortSignal): Promise<WireBody | null> {
+  if (stream === null || !isTextBody(type)) return null;
+  const reader = stream.getReader();
+  const cancel = (): void => { void reader.cancel().catch(() => undefined); };
+  signal?.addEventListener('abort', cancel, { once: true });
+  if (signal?.aborted) cancel();
+  const decoder = new TextDecoder();
+  let text = '';
+  let size = 0;
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) return signal?.aborted ? null : { text: text + decoder.decode(), type, truncated: false };
+      size += chunk.value.byteLength;
+      if (size > bodyCap) {
+        cancel();
+        return { text: null, type, truncated: true };
+      }
+      text += decoder.decode(chunk.value, { stream: true });
+    }
+  } finally {
+    signal?.removeEventListener('abort', cancel);
+    reader.releaseLock();
+  }
+}
+
+function inspectBody(body: WireBody | null): BodyShape {
+  const result: BodyShape = { paths: [], shape: {}, text: null, leaves: [], truncated: body?.truncated === true };
+  if (!body || body.text === null || !isTextBody(body.type)) return result;
+  let source: unknown = body.text;
+  try {
+    if (/json/i.test(body.type)) source = JSON.parse(body.text) as unknown;
+    else if (/x-www-form-urlencoded/i.test(body.type)) source = Object.fromEntries(new URLSearchParams(body.text));
+  } catch {
+    result.truncated = true;
+    return result;
+  }
+
+  let remaining = 128;
+  const read = (value: unknown, path: string, jsonPath: string, key: string, depth: number): { clean: JsonValue; shape: JsonValue } => {
+    remaining -= 1;
+    if (remaining < 0 || depth > 8) {
+      result.truncated = true;
+      return { clean: null, shape: 'omitted' };
+    }
+    if (Array.isArray(value)) {
+      const entries = value.slice(0, 12).map((item, index) => read(item, path + '[]', jsonPath + '[' + index + ']', key, depth + 1));
+      if (entries.length !== value.length) result.truncated = true;
+      return { clean: entries.map((entry) => entry.clean), shape: entries.length ? [entries[0]!.shape] : [] };
+    }
+    if (value !== null && typeof value === 'object') {
+      const entries = Object.entries(value).filter(([name]) => !isCredentialKey(name) && safeText(name, 64) === name).slice(0, Math.max(0, remaining));
+      if (entries.length !== Object.keys(value).length) result.truncated = true;
+      const children = entries.map(([name, item]) => {
+        const property = /^[A-Za-z_$][\w$]*$/.test(name) ? '.' + name : '[' + JSON.stringify(name) + ']';
+        return [name, read(item, path ? path + '.' + name : name, jsonPath + property, name, depth + 1)] as const;
+      });
+      return {
+        clean: Object.fromEntries(children.map(([name, entry]) => [name, entry.clean])),
+        shape: Object.fromEntries(children.map(([name, entry]) => [name, entry.shape])),
+      };
+    }
+    const raw = typeof value === 'string' ? value : String(value);
+    const kind = value === null ? 'null' : typeof value;
+    if (path && !result.paths.includes(path)) result.paths.push(path);
+    const classification = classifyValue(raw, { surface: 'api', name: key });
+    if (!classification.retainRaw || classification.class === 'secret') {
+      result.truncated = true;
+      return { clean: '[redacted]', shape: kind };
+    }
+    if (path && raw.length > 0 && value !== null) {
+      if (raw.length <= 128 && result.leaves.length < 16) result.leaves.push({ path: jsonPath, raw });
+      else result.truncated = true;
+    }
+    const clean = typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' ? value : null;
+    return { clean, shape: kind };
+  };
+
+  const { clean, shape } = read(source, '', '$', '', 0);
+  result.shape = shape && typeof shape === 'object' && !Array.isArray(shape) ? shape : { '$': shape };
+  const stored = typeof clean === 'string' ? clean : JSON.stringify(clean);
+  if (encoder.encode(stored).byteLength <= bodyCap) result.text = stored;
+  else result.truncated = true;
+  return result;
+}
+
+function drop(kind: string, ts: number): LocalRecord {
+  return { id: uuidv7(), ts, type: 'dropped', data: { count: 1, kind } };
+}
+
+export function networkRecords(packet: WireNetwork): LocalRecord[] {
+  const ts = Math.max(0, Math.round(packet.started + packet.duration));
+  const url = safeUrl(packet.url);
+  if (!url) return [drop('net.privacy', ts)];
+  const id = uuidv7();
+  const req = inspectBody(packet.request);
+  const res = inspectBody(packet.response);
+  const values: LocalValue[] = [];
+  const addBody = (kind: 'req' | 'res', body: BodyShape): string | null => {
+    if (body.text === null) return null;
+    const ref = uuidv7();
+    values.push({ id: ref, raw: body.text, path: ['body_values', kind], origin: { kind: 'unknown' }, context: { surface: 'api' } });
+    return 'blob:' + ref;
+  };
+  const reqRef = addBody('req', req);
+  const resRef = addBody('res', res);
+  const sourceValues: JsonObject[] = res.leaves.map((leaf, index) => {
+    values.push({
+      id: uuidv7(), raw: leaf.raw, path: ['source_values', String(index), 'value'], retainRaw: false,
+      origin: { kind: 'api', from: { event: id, path: leaf.path } }, context: { surface: 'api' },
+    });
+    return { path: leaf.path };
+  });
+  const data: JsonObject = {
+    kind: packet.kind, method: packet.method, url, status: packet.status, dur_ms: Math.round(packet.duration),
+    started_at: Math.round(packet.started), req_shape: req.paths, res_shape: res.shape,
+    body_ref: reqRef || resRef ? { req: reqRef, res: resRef, cap_kb: bodyCap / 1024 } : null,
+    initiator: null, effect: /^(GET|HEAD|OPTIONS)$/.test(packet.method) ? 'read' : 'mutating',
+  };
+  if (reqRef || resRef) data.body_values = {};
+  if (sourceValues.length) data.source_values = sourceValues;
+  const losses = new Set(packet.losses);
+  if (req.truncated) losses.add('net.request_body.partial');
+  if (res.truncated) losses.add('net.response_body.partial');
+  return [{ id, ts, type: 'net', data, values }, ...[...losses].map((kind) => drop(kind, ts))];
+}
+
+function wireBody(body: unknown): body is WireBody | null {
+  if (body === null) return true;
+  if (!body || typeof body !== 'object') return false;
+  const { text, type, truncated } = body as Partial<WireBody>;
+  return (text === null || (typeof text === 'string' && text.length <= bodyCap && encoder.encode(text).byteLength <= bodyCap))
+    && typeof type === 'string' && type.length <= 128 && typeof truncated === 'boolean';
+}
+
+export function isWireNetwork(packet: unknown): packet is WireNetwork {
+  if (!packet || typeof packet !== 'object') return false;
+  const data = packet as Partial<WireNetwork>;
+  return (data.kind === 'fetch' || data.kind === 'xhr' || data.kind === 'debugger')
+    && typeof data.method === 'string' && /^[A-Z][A-Z0-9_-]{0,31}$/.test(data.method)
+    && typeof data.url === 'string' && data.url.length <= 8192
+    && (data.status === null || (typeof data.status === 'number' && Number.isInteger(data.status) && data.status >= 100 && data.status <= 599))
+    && typeof data.started === 'number' && Number.isSafeInteger(data.started) && data.started >= 0
+    && typeof data.duration === 'number' && Number.isFinite(data.duration) && data.duration >= 0 && data.duration <= 86_400_000
+    && wireBody(data.request) && wireBody(data.response)
+    && Array.isArray(data.losses) && data.losses.length <= 8
+    && data.losses.every((entry) => typeof entry === 'string' && /^net\.[a-z_.]{1,60}$/.test(entry));
+}

@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<title>Действие во фрейме</title>
+<button id="frame-button">Сохранить во фрейме</button>
+<output id="frame-status" role="status"></output>
+<script>
+  document.querySelector('#frame-button').addEventListener('click', () => {
+    document.querySelector('#frame-status').textContent = 'Сохранено во фрейме';
+  });
+</script>
+</html>

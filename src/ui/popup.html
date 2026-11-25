@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tracepack</title>
+<link rel="stylesheet" href="popup.css">
+<body>
+  <header><h1>Tracepack</h1><span id="status" role="status">Подключение…</span></header>
+  <main>
+    <form id="start-form">
+      <label for="goal">Цель сессии</label>
+      <input id="goal" maxlength="180" autocomplete="off">
+      <div class="buttons"><button type="submit" class="primary">Начать запись</button>
+        <button type="button" id="retry">Повторить попытку</button></div>
+    </form>
+    <section id="recording" hidden>
+      <p id="current-goal"></p>
+      <div class="buttons"><button id="pause">Пауза</button><button id="stop" class="primary">Завершить</button></div>
+      <form id="mark-form" class="mark">
+        <label for="mark">Метка к шагу</label>
+        <div class="buttons"><input id="mark" maxlength="160" autocomplete="off" required><button>Добавить</button></div>
+      </form>
+      <div class="buttons"><button id="screenshot">Снимок WebP</button><button id="har">Подключить HAR</button></div>
+      <section id="effects-section" hidden><h2>Изменяющие шаги</h2><ul id="effects"></ul></section>
+    </section>
+    <section id="exports" hidden>
+      <h2>Экспорт</h2>
+      <label for="session">Попытка</label>
+      <select id="session"></select>
+      <label for="compare">Сравнить с попыткой</label>
+      <select id="compare"></select>
+      <div class="buttons"><button class="primary" id="export">Скачать ZIP</button></div>
+      <details id="private">
+        <summary>Сырые значения</summary>
+        <label for="reference">Значение для раскрытия</label>
+        <select id="reference"></select>
+        <div class="buttons"><button id="reveal">Скачать с раскрытием</button><button id="purge">Удалить raw</button></div>
+      </details>
+    </section>
+    <label class="check"><input type="checkbox" id="encrypt">Шифровать новые записи vault</label>
+    <p id="message" role="status" aria-live="polite"></p>
+  </main>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

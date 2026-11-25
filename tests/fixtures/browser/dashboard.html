@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<title>Дашборд заявок</title>
+<h1>Дашборд заявок</h1>
+<button id="fixture-sign-in" hidden>Войти как тестовый пользователь</button>
+<form id="filters" hidden>
+  <label for="period">Период</label>
+  <select id="period" data-testid="period" name="period">
+    <option value="7d">7 дней</option>
+    <option value="30d">30 дней</option>
+  </select>
+  <label for="status">Статус</label>
+  <select id="status" data-testid="status" name="status">
+    <option value="all">Все</option>
+    <option value="open">Открытые</option>
+  </select>
+  <button id="apply-filters" data-testid="apply-filters">Применить</button>
+</form>
+<output id="dashboard-count" data-testid="dashboard-count" role="status"></output>
+<script>
+  const filters = document.querySelector('#filters');
+  const signIn = document.querySelector('#fixture-sign-in');
+  const count = document.querySelector('#dashboard-count');
+  let generation = 0;
+  async function refresh() {
+    const current = ++generation;
+    const params = new URLSearchParams(new FormData(filters));
+    try {
+      const response = await fetch('/api/dashboard?' + params);
+      if (current !== generation) return;
+      if (response.status === 401) {
+        signIn.hidden = false;
+        filters.hidden = true;
+        count.textContent = 'Требуется вход';
+        return;
+      }
+      if (!response.ok) throw new Error('Сводка недоступна.');
+      const result = await response.json();
+      if (current !== generation) return;
+      signIn.hidden = true;
+      filters.hidden = false;
+      count.textContent = String(result.count);
+    } catch (error) {
+      if (current === generation) count.textContent = 'Сводка недоступна';
+    }
+  }
+  signIn.addEventListener('click', async () => {
+    try {
+      const response = await fetch('/fixture/sign-in', { method: 'POST' });
+      if (!response.ok) throw new Error('Вход не выполнен.');
+      await refresh();
+    } catch (error) {
+      count.textContent = 'Вход не выполнен';
+    }
+  });
+  filters.addEventListener('submit', (event) => {
+    event.preventDefault();
+    void refresh();
+  });
+  void refresh();
+</script>
+</html>

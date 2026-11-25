@@ -1,0 +1,244 @@
+import { isEventDraft, isJsonValue, isValueRef } from '../schema/events.js';
+import type { DroppedSummary, EventDraft, JsonObject, JsonValue, TraceEvent } from '../schema/events.js';
+import { ENCRYPTION_SETTING, INDEXES, requestResult, STORES, transaction } from './db.js';
+import { uuidv7 } from './ids.js';
+import type { PreparedValue, StagedVault, VaultRecord } from './vault.js';
+
+export type EventPosition = Pick<EventDraft, 'session' | 'process' | 'take' | 'tab' | 'window' | 'frame' | 'nav' | 'surface'>;
+
+export interface AppendItem {
+  readonly event: EventDraft;
+  readonly values?: readonly PreparedValue[];
+}
+
+export interface AppendReceipt {
+  readonly id: string;
+  readonly seq: number;
+  readonly duplicate: boolean;
+}
+
+export interface ReadSessionOptions {
+  readonly afterSeq?: number;
+  readonly limit?: number;
+}
+
+export interface EventLog {
+  append(items: readonly AppendItem[], options?: { checkpoint: JsonObject | null }): Promise<readonly AppendReceipt[]>;
+  readSession(session: string, options?: ReadSessionOptions): Promise<readonly TraceEvent[]>;
+  get(id: string): Promise<TraceEvent | null>;
+  recent(session: string, limit: number, type?: string): Promise<readonly TraceEvent[]>;
+  sessions(limit?: number): Promise<readonly TraceEvent[]>;
+  checkpoint(): Promise<JsonObject | null>;
+}
+
+const LAST_SEQ = Number.MAX_SAFE_INTEGER;
+const DEFAULT_PAGE_SIZE = 256;
+const MAX_PAGE_SIZE = 1000;
+const CHECKPOINT = 'capture.checkpoint';
+
+function assertSession(session: string): void {
+  if (typeof session !== 'string' || session.length === 0) throw new TypeError('Некорректный ID сессии.');
+}
+
+function sessionRange(session: string, afterSeq = -1): IDBKeyRange {
+  return IDBKeyRange.bound([session, afterSeq], [session, LAST_SEQ], true, false);
+}
+
+function nextSeq(previous: number): number {
+  if (previous === LAST_SEQ) throw new RangeError('Диапазон seq исчерпан.');
+  return previous + 1;
+}
+
+export function makeDroppedEvent(position: EventPosition, loss: DroppedSummary): EventDraft {
+  const { session, process, take, tab, window, frame, nav, surface } = position;
+  const event: EventDraft = {
+    v: 1, id: uuidv7(), ts: Date.now(), session, process, take, tab, window, frame, nav, surface,
+    type: 'dropped', data: { ...loss }, dropped: { ...loss },
+  };
+  if (!isEventDraft(event)) throw new TypeError('Некорректное событие dropped.');
+  return event;
+}
+
+function sameJson(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (typeof left !== 'object' || left === null || typeof right !== 'object' || right === null) return false;
+  if (Array.isArray(left) !== Array.isArray(right)) return false;
+  const a = left as Record<string, unknown>;
+  const b = right as Record<string, unknown>;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length
+    && keys.every((key) => Object.hasOwn(b, key) && sameJson(a[key], b[key]));
+}
+
+function collectVaultRows(event: EventDraft, values: readonly PreparedValue[], staged: StagedVault): VaultRecord[] {
+  const candidates = new Map<string, PreparedValue>();
+  for (const value of values) {
+    const ref = value.value.raw_ref;
+    if (ref === null) continue;
+    if (candidates.has(ref)) throw new Error('В батче повторяется ссылка на подготовленное значение.');
+    candidates.set(ref, value);
+  }
+
+  const linked = new Map<string, VaultRecord>();
+  const remaining: JsonValue[] = [event.data];
+  for (let node = remaining.pop(); node !== undefined; node = remaining.pop()) {
+    if (node === null || typeof node !== 'object') continue;
+    if (!Array.isArray(node) && typeof node.raw_ref === 'string' && isValueRef(node)) {
+      const ref = node.raw_ref;
+      const candidate = candidates.get(ref);
+      if (!candidate || candidate.value.hash !== node.hash
+        || candidate.value.class !== node.class || candidate.value.len !== node.len
+        || !sameJson(candidate.value.origin, node.origin)) {
+        throw new Error('В событии есть ссылка на неподготовленное значение vault.');
+      }
+      if (!linked.has(ref)) {
+        const row = staged.get(candidate);
+        if (!row) throw new Error('Подготовленное значение vault недоступно.');
+        linked.set(ref, { ...row, session: event.session });
+      }
+    }
+    for (const nested of Object.values(node)) {
+      if (nested !== null && typeof nested === 'object') remaining.push(nested);
+    }
+  }
+  if (linked.size !== candidates.size) throw new Error('У подготовленного значения vault нет ссылки в событии.');
+  return [...linked.values()];
+}
+
+async function latestSeq(events: IDBObjectStore, session: string): Promise<number> {
+  const cursor = await requestResult(events.index(INDEXES.bySessionSeq).openKeyCursor(sessionRange(session), 'prev'));
+  if (!cursor) return 0;
+  const key = cursor.key;
+  if (!Array.isArray(key) || typeof key[1] !== 'number') throw new Error('Индекс seq повреждён.');
+  return key[1];
+}
+
+function newest(index: IDBIndex, range: IDBKeyRange, limit: number): Promise<TraceEvent[]> {
+  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_PAGE_SIZE) throw new RangeError('Некорректный предел чтения.');
+  return new Promise((resolve, reject) => {
+    const result: TraceEvent[] = [];
+    const request = index.openCursor(range, 'prev');
+    request.addEventListener('error', () => reject(request.error), { once: true });
+    request.addEventListener('success', () => {
+      const cursor = request.result;
+      if (cursor) result.push(cursor.value as TraceEvent);
+      if (!cursor || result.length === limit) resolve(result);
+      else cursor.continue();
+    });
+  });
+}
+
+export function createEventLog(db: IDBDatabase, staged: StagedVault): EventLog {
+  const log: EventLog = {
+    async append(items, options) {
+      if (items.length === 0 && !options) return [];
+      const checkpoint = options ? structuredClone(options.checkpoint) : undefined;
+      if (checkpoint !== undefined && !isJsonValue(checkpoint)) throw new TypeError('Некорректное состояние записи.');
+      const snapshot = items.map(({ event, values = [] }) => {
+        if (!isEventDraft(event)) throw new TypeError('Батч содержит некорректное событие.');
+        return { event: structuredClone(event), values: [...values] };
+      });
+
+      const receipts = await transaction(db, [STORES.events, STORES.vault, STORES.settings], 'readwrite', async (tx) => {
+        const events = tx.objectStore(STORES.events);
+        const vault = tx.objectStore(STORES.vault);
+        const settings = tx.objectStore(STORES.settings);
+        const encrypted = await requestResult(settings.get(ENCRYPTION_SETTING)) === true;
+        const sequences = new Map<string, number>();
+        const result: AppendReceipt[] = [];
+
+        for (const { event, values } of snapshot) {
+          const existing = await requestResult(events.get(event.id)) as TraceEvent | undefined;
+          if (existing) {
+            const { seq, ...stored } = existing;
+            if (!sameJson(stored, event)) throw new Error('Один ID соответствует разным событиям.');
+            result.push({ id: event.id, seq, duplicate: true });
+            continue;
+          }
+
+          const rawRows = collectVaultRows(event, values, staged);
+          for (const row of rawRows) {
+            if (encrypted && row.payload.mode === 'plain') {
+              throw new Error('Режим vault изменился. Подготовьте значения батча заново.');
+            }
+            await requestResult(vault.add(row));
+          }
+          const previous = sequences.get(event.session) ?? await latestSeq(events, event.session);
+          const seq = nextSeq(previous);
+          await requestResult(events.add({ ...event, seq }));
+          sequences.set(event.session, seq);
+          result.push({ id: event.id, seq, duplicate: false });
+        }
+        if (checkpoint !== undefined) await requestResult(settings.put(checkpoint, CHECKPOINT));
+        return result;
+      });
+
+      for (const { values } of snapshot) {
+        for (const value of values) staged.delete(value);
+      }
+      return receipts;
+    },
+
+    async readSession(session, options = {}) {
+      assertSession(session);
+      const { afterSeq = -1, limit = DEFAULT_PAGE_SIZE } = options;
+      if (!Number.isSafeInteger(afterSeq) || afterSeq < -1 || !Number.isSafeInteger(limit)
+        || limit < 1 || limit > MAX_PAGE_SIZE) {
+        throw new RangeError('Некорректная страница журнала.');
+      }
+      if (afterSeq === LAST_SEQ) return [];
+      return transaction(db, [STORES.events], 'readonly', async (tx) =>
+        await requestResult(tx.objectStore(STORES.events).index(INDEXES.bySessionSeq)
+          .getAll(sessionRange(session, afterSeq), limit)) as TraceEvent[],
+      );
+    },
+
+    async get(id) {
+      return transaction(db, [STORES.events], 'readonly', async (tx) =>
+        (await requestResult(tx.objectStore(STORES.events).get(id)) as TraceEvent | undefined) ?? null,
+      );
+    },
+
+    async recent(session, limit, type) {
+      assertSession(session);
+      return transaction(db, [STORES.events], 'readonly', async (tx) => {
+        const events = tx.objectStore(STORES.events);
+        return type === undefined
+          ? newest(events.index(INDEXES.bySessionSeq), sessionRange(session), limit)
+          : newest(events.index(INDEXES.bySessionTypeSeq), IDBKeyRange.bound([session, type, 0], [session, type, LAST_SEQ]), limit);
+      });
+    },
+
+    async sessions(limit = 50) {
+      const type = 'session.start';
+      return transaction(db, [STORES.events], 'readonly', async (tx) => newest(
+        tx.objectStore(STORES.events).index(INDEXES.byTypeTime), IDBKeyRange.bound([type, 0], [type, LAST_SEQ, '\uffff']), limit,
+      ));
+    },
+
+    async checkpoint() {
+      return transaction(db, [STORES.settings], 'readonly', async (tx) =>
+        (await requestResult(tx.objectStore(STORES.settings).get(CHECKPOINT)) as JsonObject | undefined) ?? null,
+      );
+    },
+  };
+  return Object.freeze(log);
+}
+
+export async function purgeSessionRaw(db: IDBDatabase, session: string): Promise<number> {
+  assertSession(session);
+  return transaction(db, [STORES.events, STORES.vault], 'readwrite', async (tx) => {
+    const vault = tx.objectStore(STORES.vault);
+    const range = IDBKeyRange.bound([session, ''], [session, '\uffff']);
+    const count = await requestResult(vault.count(range));
+    if (count === 0) return 0;
+    const events = tx.objectStore(STORES.events);
+    const cursor = await requestResult(events.index(INDEXES.bySessionSeq).openCursor(sessionRange(session), 'prev'));
+    if (!cursor) throw new Error('Для записей vault отсутствует сессия.');
+    const last = cursor.value as TraceEvent;
+    const marker = makeDroppedEvent(last, { count, kind: 'vault.raw.purged' });
+    await requestResult(vault.delete(range));
+    await requestResult(events.add({ ...marker, seq: nextSeq(last.seq) }));
+    return count;
+  });
+}

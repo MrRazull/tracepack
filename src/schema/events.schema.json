@@ -1,0 +1,444 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tracepack.local/schema/events.schema.json",
+  "title": "Конверт событий Tracepack",
+  "description": "Открытый JSON-конверт Tracepack. Неизвестные поля и типы событий сохраняются. Версия v1 задаёт известные структуры data; будущие целые версии остаются читаемыми по совместимому конверту.",
+  "$defs": {
+    "jsonValue": {
+      "anyOf": [
+        { "type": "null" },
+        { "type": "boolean" },
+        { "type": "number" },
+        { "type": "string" },
+        { "type": "array", "items": { "$ref": "#/$defs/jsonValue" } },
+        { "type": "object", "additionalProperties": { "$ref": "#/$defs/jsonValue" } }
+      ]
+    },
+    "uuidV7": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-7[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
+    },
+    "sha1Fingerprint": {
+      "type": "string",
+      "pattern": "^sha1:[0-9a-fA-F]{40}$"
+    },
+    "hmac": {
+      "type": "string",
+      "pattern": "^hmac:[0-9a-fA-F]{64}$"
+    },
+    "droppedSummary": {
+      "type": "object",
+      "required": ["count", "kind"],
+      "properties": {
+        "count": { "type": "integer", "minimum": 0 },
+        "kind": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": { "$ref": "#/$defs/jsonValue" }
+    },
+    "eventOrigin": {
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "kind": { "type": "string", "minLength": 1 },
+        "from": { "type": "object", "additionalProperties": { "$ref": "#/$defs/jsonValue" } }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "kind": { "const": "api" } }, "required": ["kind"] },
+          "then": {
+            "required": ["from"],
+            "properties": {
+              "from": {
+                "type": "object",
+                "required": ["event", "path"],
+                "properties": {
+                  "event": { "$ref": "#/$defs/uuidV7" },
+                  "path": { "type": "string", "minLength": 1 }
+                },
+                "additionalProperties": { "$ref": "#/$defs/jsonValue" }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "kind": { "const": "clipboard" } },
+            "required": ["kind", "from"]
+          },
+          "then": {
+            "properties": {
+              "from": {
+                "type": "object",
+                "required": ["tab", "event", "el_fp"],
+                "properties": {
+                  "tab": { "type": "integer", "minimum": 0 },
+                  "event": { "$ref": "#/$defs/uuidV7" },
+                  "el_fp": { "$ref": "#/$defs/sha1Fingerprint" }
+                },
+                "additionalProperties": { "$ref": "#/$defs/jsonValue" }
+              }
+            }
+          }
+        }
+      ],
+      "additionalProperties": { "$ref": "#/$defs/jsonValue" }
+    },
+    "valueRef": {
+      "type": "object",
+      "required": ["raw_ref", "hash", "class", "len", "origin"],
+      "properties": {
+        "raw_ref": {
+          "anyOf": [
+            { "type": "null" },
+            { "type": "string", "pattern": "^vault:.+" }
+          ]
+        },
+        "hash": { "$ref": "#/$defs/hmac" },
+        "class": { "enum": ["plain", "pii", "secret"] },
+        "len": { "type": "integer", "minimum": 0 },
+        "origin": { "$ref": "#/$defs/eventOrigin" }
+      },
+      "additionalProperties": { "$ref": "#/$defs/jsonValue" }
+    },
+    "elementAnchor": {
+      "type": "object",
+      "required": ["kind", "sig"],
+      "properties": {
+        "kind": { "type": "string", "minLength": 1 },
+        "sig": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": { "$ref": "#/$defs/jsonValue" }
+    },
+    "candidate": {
+      "type": "object",
+      "required": ["kind", "sel", "matches"],
+      "properties": {
+        "kind": { "type": "string", "minLength": 1 },
+        "sel": { "type": "string", "minLength": 1 },
+        "matches": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": { "$ref": "#/$defs/jsonValue" }
+    },
+    "shadowEntry": {
+      "type": "object",
+      "required": ["host", "mode"],
+      "properties": {
+        "host": { "type": "string", "minLength": 1 },
+        "mode": { "enum": ["open", "closed"] }
+      },
+      "additionalProperties": { "$ref": "#/$defs/jsonValue" }
+    },
+    "elementFingerprint": {
+      "type": "object",
+      "required": ["tag", "role", "name", "text", "attrs", "path", "anchors", "shadow", "frame_chain", "rect", "neighbors", "candidates", "fp"],
+      "properties": {
+        "tag": { "type": "string", "minLength": 1 },
+        "role": { "type": ["string", "null"] },
+        "name": { "type": ["string", "null"] },
+        "text": { "type": ["string", "null"] },
+        "attrs": { "type": "object", "additionalProperties": { "type": "string" } },
+        "path": { "type": "string", "minLength": 1 },
+        "anchors": { "type": "array", "items": { "$ref": "#/$defs/elementAnchor" } },
+        "shadow": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "frame_chain": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "rect": {
+          "type": "array",
+          "prefixItems": [
+            { "type": "number" },
+            { "type": "number" },
+            { "type": "number", "minimum": 0 },
+            { "type": "number", "minimum": 0 }
+          ],
+          "minItems": 4,
+          "maxItems": 4
+        },
+        "neighbors": {
+          "type": "object",
+          "required": ["label", "prev_text"],
+          "properties": {
+            "label": { "type": ["string", "null"] },
+            "prev_text": { "type": ["string", "null"] }
+          },
+          "additionalProperties": { "$ref": "#/$defs/jsonValue" }
+        },
+        "candidates": { "type": "array", "items": { "$ref": "#/$defs/candidate" } },
+        "fp": { "$ref": "#/$defs/sha1Fingerprint" }
+      },
+      "additionalProperties": { "$ref": "#/$defs/jsonValue" }
+    },
+    "stateAnchor": {
+      "type": "object",
+      "required": ["sig"],
+      "properties": { "sig": { "type": "string", "minLength": 1 } },
+      "additionalProperties": { "$ref": "#/$defs/jsonValue" }
+    },
+    "changedAnchor": {
+      "type": "object",
+      "required": ["sig", "before", "after"],
+      "properties": {
+        "sig": { "type": "string", "minLength": 1 },
+        "before": { "$ref": "#/$defs/jsonValue" },
+        "after": { "$ref": "#/$defs/jsonValue" }
+      },
+      "additionalProperties": { "$ref": "#/$defs/jsonValue" }
+    },
+    "stateData": {
+      "type": "object",
+      "description": "Runtime cap: не более 15 элементов суммарно в appeared/disappeared/changed и не более 2048 байт UTF-8 для сериализованного data. При достижении лимита truncated обязан явно отражать усечение.",
+      "required": ["step", "url_before", "url_after", "appeared", "disappeared", "changed", "settled_ms", "net_refs", "truncated"],
+      "properties": {
+        "step": { "$ref": "#/$defs/uuidV7" },
+        "url_before": { "type": "string" },
+        "url_after": { "type": "string" },
+        "appeared": { "type": "array", "maxItems": 15, "items": { "type": "string", "minLength": 1 } },
+        "disappeared": { "type": "array", "maxItems": 15, "items": { "type": "string", "minLength": 1 } },
+        "changed": { "type": "array", "maxItems": 15, "items": { "$ref": "#/$defs/changedAnchor" } },
+        "settled_ms": { "type": "number", "minimum": 0 },
+        "net_refs": { "type": "array", "items": { "$ref": "#/$defs/uuidV7" } },
+        "truncated": { "type": "boolean" }
+      },
+      "additionalProperties": { "$ref": "#/$defs/jsonValue" }
+    },
+    "bodyRef": {
+      "type": "object",
+      "required": ["req", "res", "cap_kb"],
+      "properties": {
+        "req": { "anyOf": [{ "type": "null" }, { "type": "string", "pattern": "^(?:vault|blob):.+" }] },
+        "res": { "anyOf": [{ "type": "null" }, { "type": "string", "pattern": "^(?:vault|blob):.+" }] },
+        "cap_kb": { "type": "number", "minimum": 0 }
+      },
+      "additionalProperties": { "$ref": "#/$defs/jsonValue" }
+    },
+    "initiator": {
+      "type": "object",
+      "required": ["event", "window_ms"],
+      "properties": {
+        "event": { "$ref": "#/$defs/uuidV7" },
+        "window_ms": { "type": "number", "minimum": 0 }
+      },
+      "additionalProperties": { "$ref": "#/$defs/jsonValue" }
+    },
+    "netData": {
+      "type": "object",
+      "required": ["kind", "method", "url", "status", "dur_ms", "req_shape", "res_shape", "body_ref", "initiator", "effect"],
+      "properties": {
+        "kind": { "enum": ["fetch", "xhr", "debugger"] },
+        "method": { "type": "string", "minLength": 1 },
+        "url": { "type": "string" },
+        "status": { "anyOf": [{ "type": "null" }, { "type": "integer", "minimum": 100, "maximum": 599 }] },
+        "dur_ms": { "type": "number", "minimum": 0 },
+        "req_shape": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "res_shape": { "type": "object", "additionalProperties": { "$ref": "#/$defs/jsonValue" } },
+        "body_ref": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/bodyRef" }] },
+        "initiator": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/initiator" }] },
+        "effect": { "enum": ["read", "mutating", "unknown"] }
+      },
+      "additionalProperties": { "$ref": "#/$defs/jsonValue" }
+    },
+    "beforeInput": {
+      "type": "object",
+      "required": ["inputType"],
+      "properties": {
+        "inputType": { "type": "string", "minLength": 1 },
+        "data": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/valueRef" }] },
+        "isComposing": { "type": "boolean" }
+      },
+      "additionalProperties": { "$ref": "#/$defs/jsonValue" }
+    },
+    "composition": {
+      "type": "object",
+      "required": ["phase", "data", "isComposing"],
+      "properties": {
+        "phase": { "enum": ["start", "update", "end"] },
+        "data": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/valueRef" }] },
+        "isComposing": { "type": "boolean" }
+      },
+      "additionalProperties": { "$ref": "#/$defs/jsonValue" }
+    },
+    "dataObject": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/jsonValue" }
+    },
+    "eventEnvelope": {
+      "type": "object",
+      "required": ["v", "id", "ts", "session", "process", "take", "tab", "window", "frame", "nav", "surface", "type", "data", "dropped"],
+      "properties": {
+        "v": { "type": "integer", "minimum": 1 },
+        "id": { "$ref": "#/$defs/uuidV7" },
+        "ts": { "type": "integer", "minimum": 0 },
+        "session": { "type": "string", "minLength": 1 },
+        "process": { "type": "string", "minLength": 1 },
+        "take": { "type": "integer", "minimum": 1 },
+        "tab": { "type": "integer", "minimum": 1 },
+        "window": { "type": "integer", "minimum": 1 },
+        "frame": { "type": "string", "minLength": 1 },
+        "nav": { "type": "string", "minLength": 1 },
+        "surface": { "type": "string", "minLength": 1 },
+        "type": { "type": "string", "minLength": 1 },
+        "data": { "$ref": "#/$defs/dataObject" },
+        "dropped": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/droppedSummary" }] }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "v": { "type": "integer", "minimum": 1 } }, "required": ["v"] },
+          "then": {
+            "allOf": [
+              {
+                "if": { "properties": { "type": { "const": "click" } }, "required": ["type"] },
+                "then": { "properties": { "data": { "required": ["element"], "properties": { "element": { "$ref": "#/$defs/elementFingerprint" } } } } }
+              },
+              {
+                "if": { "properties": { "type": { "const": "state" } }, "required": ["type"] },
+                "then": { "properties": { "data": { "$ref": "#/$defs/stateData" } } }
+              },
+              {
+                "if": { "properties": { "type": { "const": "net" } }, "required": ["type"] },
+                "then": { "properties": { "data": { "$ref": "#/$defs/netData" } } }
+              },
+              {
+                "if": { "properties": { "type": { "const": "key" } }, "required": ["type"] },
+                "then": {
+                  "properties": {
+                    "data": {
+                      "required": ["key", "code"],
+                      "properties": {
+                        "key": { "type": "string", "minLength": 1 },
+                        "code": { "type": "string" },
+                        "element": { "$ref": "#/$defs/elementFingerprint" }
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "if": { "properties": { "type": { "const": "input" } }, "required": ["type"] },
+                "then": {
+                  "properties": {
+                    "data": {
+                      "required": ["element", "value", "inputType"],
+                      "properties": {
+                        "element": { "$ref": "#/$defs/elementFingerprint" },
+                        "value": { "$ref": "#/$defs/valueRef" },
+                        "inputType": { "type": "string", "minLength": 1 },
+                        "beforeinput": { "$ref": "#/$defs/beforeInput" },
+                        "composition": { "$ref": "#/$defs/composition" }
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "type": { "const": "select" }
+                  },
+                  "required": ["type"]
+                },
+                "then": {
+                  "properties": {
+                    "data": {
+                      "required": ["element", "value"],
+                      "properties": {
+                        "element": { "$ref": "#/$defs/elementFingerprint" },
+                        "value": { "$ref": "#/$defs/valueRef" }
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "type": { "enum": ["clipboard.copy", "clipboard.cut", "clipboard.paste"] }
+                  },
+                  "required": ["type"]
+                },
+                "then": {
+                  "properties": {
+                    "data": {
+                      "required": ["value"],
+                      "properties": {
+                        "element": { "$ref": "#/$defs/elementFingerprint" },
+                        "value": { "$ref": "#/$defs/valueRef" }
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "if": { "properties": { "type": { "const": "submit" } }, "required": ["type"] },
+                "then": {
+                  "properties": {
+                    "data": { "required": ["element"], "properties": { "element": { "$ref": "#/$defs/elementFingerprint" } } }
+                  }
+                }
+              },
+              {
+                "if": { "properties": { "type": { "const": "effect.confirm" } }, "required": ["type"] },
+                "then": {
+                  "properties": {
+                    "data": { "properties": { "value": { "$ref": "#/$defs/valueRef" } } }
+                  }
+                }
+              },
+              {
+                "if": { "properties": { "type": { "const": "tab.link" } }, "required": ["type"] },
+                "then": {
+                  "properties": {
+                    "data": {
+                      "required": ["source_tab", "target_tab", "link_id", "relation"],
+                      "properties": {
+                        "source_tab": { "type": "integer", "minimum": 1 },
+                        "target_tab": { "type": "integer", "minimum": 1 },
+                        "link_id": { "type": "string", "minLength": 1 },
+                        "relation": { "type": "string", "minLength": 1 },
+                        "source_event": { "$ref": "#/$defs/uuidV7" }
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "if": { "properties": { "type": { "const": "dropped" } }, "required": ["type"] },
+                "then": {
+                  "description": "data.count и data.kind должны совпадать с dropped.count и dropped.kind; draft-2020-12 не умеет выразить сравнение значений полей, поэтому равенство проверяется runtime guard.",
+                  "properties": {
+                    "dropped": { "$ref": "#/$defs/droppedSummary" },
+                    "data": {
+                      "required": ["count", "kind"],
+                      "properties": {
+                        "count": { "type": "integer", "minimum": 0 },
+                        "kind": { "type": "string", "minLength": 1 }
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "if": { "properties": { "type": { "not": { "const": "dropped" } } }, "required": ["type"] },
+                "then": { "properties": { "dropped": { "const": null } } }
+              }
+            ]
+          }
+        }
+      ],
+      "additionalProperties": { "$ref": "#/$defs/jsonValue" }
+    },
+    "eventDraft": {
+      "allOf": [
+        { "$ref": "#/$defs/eventEnvelope" },
+        { "properties": { "seq": false } }
+      ]
+    },
+    "traceEvent": {
+      "allOf": [
+        { "$ref": "#/$defs/eventEnvelope" },
+        { "required": ["seq"], "properties": { "seq": { "type": "integer", "minimum": 0 } } }
+      ]
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/eventDraft" },
+    { "$ref": "#/$defs/traceEvent" }
+  ]
+}

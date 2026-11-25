@@ -1,0 +1,22 @@
+{
+  "v": 2,
+  "id": "019b2dcd-f130-701e-801e-00000000001e",
+  "seq": 0,
+  "ts": 1766000030000,
+  "session": "s_derive_02",
+  "process": "p_derive_02",
+  "take": 2,
+  "tab": 8,
+  "window": 1,
+  "frame": "f0",
+  "nav": "n_dashboard",
+  "surface": "browser",
+  "type": "derive.annotation",
+  "data": {
+    "algorithm": "derive-v2",
+    "source_ids": ["019b2dcd-e578-701b-801b-00000000001b"],
+    "payload": { "confidence": 0.94, "label": "filtered-result" }
+  },
+  "dropped": null,
+  "derive_meta": { "model": "fixture", "revision": 2 }
+}

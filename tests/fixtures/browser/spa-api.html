@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<title>Оформление заявки</title>
+<h1>Оформление заявки</h1>
+<form id="order">
+  <label for="customer-id">Клиент</label>
+  <input id="customer-id" data-testid="customer-id" name="customerId" required>
+  <label for="sku">Артикул</label>
+  <input id="sku" data-testid="sku" name="sku" required>
+  <button id="create-order" data-testid="create-order">Создать заявку</button>
+</form>
+<output id="order-status" data-testid="order-status" role="status"></output>
+<script>
+  const form = document.querySelector('#order');
+  const button = document.querySelector('#create-order');
+  const status = document.querySelector('#order-status');
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    button.disabled = true;
+    try {
+      const fields = new FormData(form);
+      const response = await fetch('/api/orders', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ customerId: fields.get('customerId'), items: [{ sku: fields.get('sku') }] }),
+      });
+      if (!response.ok) throw new Error('Заявка отклонена.');
+      const order = await response.json();
+      history.pushState({}, '', '/spa-api.html?order=' + encodeURIComponent(order.id));
+      status.textContent = 'Заявка создана · ' + order.id;
+    } catch (error) {
+      status.textContent = error instanceof Error ? error.message : 'Оформление прервано.';
+    } finally {
+      button.disabled = false;
+    }
+  });
+</script>
+</html>

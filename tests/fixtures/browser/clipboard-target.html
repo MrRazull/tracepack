@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<title>Получатель кода</title>
+<h1>Получатель кода</h1>
+<form>
+  <label for="target-code">Код заказа</label>
+  <input id="target-code" data-testid="target-code" required>
+  <button id="verify-code" data-testid="verify-code">Проверить код</button>
+</form>
+<output id="code-status" role="status"></output>
+<script>
+  const code = document.querySelector('#target-code');
+  const status = document.querySelector('#code-status');
+  document.querySelector('form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    status.textContent = code.value === 'DEMO-4827' ? 'Код подтверждён' : 'Код неизвестен';
+  });
+</script>
+</html>

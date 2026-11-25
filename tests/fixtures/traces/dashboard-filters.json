@@ -1,0 +1,353 @@
+[
+  {
+    "v": 1,
+    "id": "019b2dcd-d1f0-7016-8016-000000000016",
+    "seq": 0,
+    "ts": 1766000022000,
+    "session": "s_dash_01",
+    "process": "p_browser_03",
+    "take": 1,
+    "tab": 8,
+    "window": 1,
+    "frame": "f0",
+    "nav": "n_dashboard",
+    "surface": "browser",
+    "type": "session.start",
+    "data": {
+      "goal": "Показать открытые заявки за последние 30 дней",
+      "preconditions": [
+        "Открыт браузерный контекст с активной сессией пользователя сайта."
+      ]
+    },
+    "dropped": null
+  },
+  {
+    "v": 1,
+    "id": "019b2dcd-d5d8-7017-8017-000000000017",
+    "seq": 1,
+    "ts": 1766000023000,
+    "session": "s_dash_01",
+    "process": "p_browser_03",
+    "take": 1,
+    "tab": 8,
+    "window": 1,
+    "frame": "f0",
+    "nav": "n_dashboard",
+    "surface": "browser",
+    "type": "navigate",
+    "data": {
+      "url": "https://tracepack.test/dashboard.html",
+      "cause": "user"
+    },
+    "dropped": null
+  },
+  {
+    "v": 1,
+    "id": "019b2dcd-d9c0-7018-8018-000000000018",
+    "seq": 2,
+    "ts": 1766000024000,
+    "session": "s_dash_01",
+    "process": "p_browser_03",
+    "take": 1,
+    "tab": 8,
+    "window": 1,
+    "frame": "f0",
+    "nav": "n_dashboard",
+    "surface": "browser",
+    "type": "net",
+    "data": {
+      "kind": "fetch",
+      "method": "GET",
+      "url": "https://tracepack.test/api/dashboard?period=7d&status=all",
+      "status": 200,
+      "dur_ms": 31,
+      "req_shape": [
+        "period",
+        "status"
+      ],
+      "res_shape": {
+        "period": "string",
+        "status": "string",
+        "count": "number"
+      },
+      "body_ref": null,
+      "initiator": null,
+      "effect": "read"
+    },
+    "dropped": null
+  },
+  {
+    "v": 1,
+    "id": "019b2dcd-dda8-7019-8019-000000000019",
+    "seq": 3,
+    "ts": 1766000025000,
+    "session": "s_dash_01",
+    "process": "p_browser_03",
+    "take": 1,
+    "tab": 8,
+    "window": 1,
+    "frame": "f0",
+    "nav": "n_dashboard",
+    "surface": "browser",
+    "type": "select",
+    "data": {
+      "value": {
+        "raw_ref": null,
+        "hash": "hmac:6666666666666666666666666666666666666666666666666666666666666666",
+        "class": "plain",
+        "len": 3,
+        "origin": {
+          "kind": "select"
+        },
+        "example": "30d"
+      },
+      "element": {
+        "tag": "select",
+        "role": "combobox",
+        "name": "Период",
+        "text": null,
+        "attrs": {
+          "id": "period"
+        },
+        "path": "html > body > form#filters > select#period",
+        "anchors": [
+          {
+            "kind": "id",
+            "sig": "period"
+          }
+        ],
+        "shadow": [],
+        "frame_chain": [],
+        "rect": [
+          32,
+          80,
+          160,
+          32
+        ],
+        "neighbors": {
+          "label": "Период",
+          "prev_text": null
+        },
+        "candidates": [
+          {
+            "kind": "css",
+            "sel": "#period",
+            "matches": 1
+          }
+        ],
+        "fp": "sha1:9123456789abcdef0123456789abcdef01234567"
+      }
+    },
+    "dropped": null
+  },
+  {
+    "v": 1,
+    "id": "019b2dcd-e190-701a-801a-00000000001a",
+    "seq": 4,
+    "ts": 1766000026000,
+    "session": "s_dash_01",
+    "process": "p_browser_03",
+    "take": 1,
+    "tab": 8,
+    "window": 1,
+    "frame": "f0",
+    "nav": "n_dashboard",
+    "surface": "browser",
+    "type": "select",
+    "data": {
+      "value": {
+        "raw_ref": null,
+        "hash": "hmac:7777777777777777777777777777777777777777777777777777777777777777",
+        "class": "plain",
+        "len": 4,
+        "origin": {
+          "kind": "select"
+        },
+        "example": "open"
+      },
+      "element": {
+        "tag": "select",
+        "role": "combobox",
+        "name": "Статус",
+        "text": null,
+        "attrs": {
+          "id": "status"
+        },
+        "path": "html > body > form#filters > select#status",
+        "anchors": [
+          {
+            "kind": "id",
+            "sig": "status"
+          }
+        ],
+        "shadow": [],
+        "frame_chain": [],
+        "rect": [
+          220,
+          80,
+          120,
+          32
+        ],
+        "neighbors": {
+          "label": "Статус",
+          "prev_text": "Period"
+        },
+        "candidates": [
+          {
+            "kind": "css",
+            "sel": "#status",
+            "matches": 1
+          }
+        ],
+        "fp": "sha1:9223456789abcdef0123456789abcdef01234567"
+      }
+    },
+    "dropped": null
+  },
+  {
+    "v": 1,
+    "id": "019b2dcd-e578-701b-801b-00000000001b",
+    "seq": 5,
+    "ts": 1766000027000,
+    "session": "s_dash_01",
+    "process": "p_browser_03",
+    "take": 1,
+    "tab": 8,
+    "window": 1,
+    "frame": "f0",
+    "nav": "n_dashboard",
+    "surface": "browser",
+    "type": "click",
+    "data": {
+      "element": {
+        "tag": "button",
+        "role": "button",
+        "name": "Применить",
+        "text": "Применить",
+        "attrs": {
+          "id": "apply-filters"
+        },
+        "path": "html > body > form#filters > button#apply-filters",
+        "anchors": [
+          {
+            "kind": "id",
+            "sig": "apply-filters"
+          }
+        ],
+        "shadow": [],
+        "frame_chain": [],
+        "rect": [
+          360,
+          80,
+          120,
+          32
+        ],
+        "neighbors": {
+          "label": null,
+          "prev_text": "Status"
+        },
+        "candidates": [
+          {
+            "kind": "css",
+            "sel": "#apply-filters",
+            "matches": 1
+          }
+        ],
+        "fp": "sha1:a123456789abcdef0123456789abcdef01234567"
+      }
+    },
+    "dropped": null
+  },
+  {
+    "v": 1,
+    "id": "019b2dcd-e960-701c-801c-00000000001c",
+    "seq": 6,
+    "ts": 1766000028000,
+    "session": "s_dash_01",
+    "process": "p_browser_03",
+    "take": 1,
+    "tab": 8,
+    "window": 1,
+    "frame": "f0",
+    "nav": "n_dashboard",
+    "surface": "browser",
+    "type": "net",
+    "data": {
+      "kind": "fetch",
+      "method": "GET",
+      "url": "https://tracepack.test/api/dashboard?period=30d&status=open",
+      "status": 200,
+      "dur_ms": 24,
+      "req_shape": [
+        "period",
+        "status"
+      ],
+      "res_shape": {
+        "period": "string",
+        "status": "string",
+        "count": "number"
+      },
+      "body_ref": null,
+      "initiator": {
+        "event": "019b2dcd-e578-701b-801b-00000000001b",
+        "window_ms": 300
+      },
+      "effect": "read"
+    },
+    "dropped": null
+  },
+  {
+    "v": 1,
+    "id": "019b2dcd-ed48-701d-801d-00000000001d",
+    "seq": 7,
+    "ts": 1766000029000,
+    "session": "s_dash_01",
+    "process": "p_browser_03",
+    "take": 1,
+    "tab": 8,
+    "window": 1,
+    "frame": "f0",
+    "nav": "n_dashboard",
+    "surface": "browser",
+    "type": "state",
+    "data": {
+      "step": "019b2dcd-e578-701b-801b-00000000001b",
+      "url_before": "https://tracepack.test/dashboard.html",
+      "url_after": "https://tracepack.test/dashboard.html",
+      "appeared": [],
+      "disappeared": [],
+      "changed": [
+        {
+          "sig": "#dashboard-count",
+          "before": 14,
+          "after": 65
+        }
+      ],
+      "settled_ms": 65,
+      "net_refs": [
+        "019b2dcd-e960-701c-801c-00000000001c"
+      ],
+      "truncated": false
+    },
+    "dropped": null
+  },
+  {
+    "v": 1,
+    "id": "019b2dcd-f130-7000-8000-0000000000fe",
+    "seq": 8,
+    "ts": 1766000030000,
+    "session": "s_dash_01",
+    "process": "p_browser_03",
+    "take": 1,
+    "tab": 8,
+    "window": 1,
+    "frame": "f0",
+    "nav": "n_dashboard",
+    "surface": "browser",
+    "type": "session.stop",
+    "data": {
+      "reason": "user"
+    },
+    "dropped": null
+  }
+]

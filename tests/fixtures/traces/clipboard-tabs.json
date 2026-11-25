@@ -1,0 +1,533 @@
+[
+  {
+    "v": 1,
+    "id": "019b2dcd-7fe8-7001-8001-000000000001",
+    "seq": 0,
+    "ts": 1766000001000,
+    "session": "s_clip_01",
+    "process": "p_browser_01",
+    "take": 1,
+    "tab": 1,
+    "window": 1,
+    "frame": "f0",
+    "nav": "n_source",
+    "surface": "browser",
+    "type": "session.start",
+    "data": {
+      "goal": "Скопировать код в новую вкладку и подтвердить его",
+      "preconditions": []
+    },
+    "dropped": null
+  },
+  {
+    "v": 1,
+    "id": "019b2dcd-83d0-7002-8002-000000000002",
+    "seq": 1,
+    "ts": 1766000002000,
+    "session": "s_clip_01",
+    "process": "p_browser_01",
+    "take": 1,
+    "tab": 1,
+    "window": 1,
+    "frame": "f0",
+    "nav": "n_source",
+    "surface": "browser",
+    "type": "navigate",
+    "data": {
+      "url": "https://tracepack.test/clipboard-source.html",
+      "cause": "user"
+    },
+    "dropped": null
+  },
+  {
+    "v": 1,
+    "id": "019b2dcd-87b8-7003-8003-000000000003",
+    "seq": 2,
+    "ts": 1766000003000,
+    "session": "s_clip_01",
+    "process": "p_browser_01",
+    "take": 1,
+    "tab": 1,
+    "window": 1,
+    "frame": "f0",
+    "nav": "n_source",
+    "surface": "browser",
+    "type": "click",
+    "data": {
+      "element": {
+        "tag": "input",
+        "role": "textbox",
+        "name": "Код заказа",
+        "text": null,
+        "attrs": {
+          "id": "source-code",
+          "type": "text",
+          "readonly": ""
+        },
+        "path": "html > body > input#source-code",
+        "anchors": [
+          {
+            "kind": "id",
+            "sig": "source-code"
+          }
+        ],
+        "shadow": [],
+        "frame_chain": [],
+        "rect": [
+          24,
+          32,
+          280,
+          36
+        ],
+        "neighbors": {
+          "label": "Код заказа",
+          "prev_text": null
+        },
+        "candidates": [
+          {
+            "kind": "css",
+            "sel": "#source-code",
+            "matches": 1
+          }
+        ],
+        "fp": "sha1:0123456789abcdef0123456789abcdef01234567"
+      }
+    },
+    "dropped": null
+  },
+  {
+    "v": 1,
+    "id": "019b2dcd-8ba0-7004-8004-000000000004",
+    "seq": 3,
+    "ts": 1766000004000,
+    "session": "s_clip_01",
+    "process": "p_browser_01",
+    "take": 1,
+    "tab": 1,
+    "window": 1,
+    "frame": "f0",
+    "nav": "n_source",
+    "surface": "browser",
+    "type": "key",
+    "data": {
+      "key": "c",
+      "code": "KeyC",
+      "ctrl": true
+    },
+    "dropped": null
+  },
+  {
+    "v": 1,
+    "id": "019b2dcd-8f88-7005-8005-000000000005",
+    "seq": 4,
+    "ts": 1766000005000,
+    "session": "s_clip_01",
+    "process": "p_browser_01",
+    "take": 1,
+    "tab": 1,
+    "window": 1,
+    "frame": "f0",
+    "nav": "n_source",
+    "surface": "browser",
+    "type": "clipboard.copy",
+    "data": {
+      "value": {
+        "raw_ref": null,
+        "hash": "hmac:1111111111111111111111111111111111111111111111111111111111111111",
+        "class": "plain",
+        "len": 9,
+        "origin": {
+          "kind": "unknown"
+        }
+      },
+      "format": "text/plain",
+      "element": {
+        "tag": "input",
+        "role": "textbox",
+        "name": "Код заказа",
+        "text": null,
+        "attrs": {
+          "id": "source-code",
+          "type": "text",
+          "readonly": ""
+        },
+        "path": "html > body > input#source-code",
+        "anchors": [
+          {
+            "kind": "id",
+            "sig": "source-code"
+          }
+        ],
+        "shadow": [],
+        "frame_chain": [],
+        "rect": [
+          24,
+          32,
+          280,
+          36
+        ],
+        "neighbors": {
+          "label": "Код заказа",
+          "prev_text": null
+        },
+        "candidates": [
+          {
+            "kind": "css",
+            "sel": "#source-code",
+            "matches": 1
+          }
+        ],
+        "fp": "sha1:0123456789abcdef0123456789abcdef01234567"
+      }
+    },
+    "dropped": null
+  },
+  {
+    "v": 1,
+    "id": "019b2dcd-9370-7006-8006-000000000006",
+    "seq": 5,
+    "ts": 1766000006000,
+    "session": "s_clip_01",
+    "process": "p_browser_01",
+    "take": 1,
+    "tab": 1,
+    "window": 1,
+    "frame": "f0",
+    "nav": "n_source",
+    "surface": "browser",
+    "type": "click",
+    "data": {
+      "element": {
+        "tag": "a",
+        "role": "link",
+        "name": "Открыть получателя",
+        "text": "Открыть получателя",
+        "attrs": {
+          "id": "open-target",
+          "target": "_blank"
+        },
+        "path": "html > body > a#open-target",
+        "anchors": [],
+        "shadow": [],
+        "frame_chain": [],
+        "rect": [
+          320,
+          70,
+          165,
+          20
+        ],
+        "neighbors": {
+          "label": null,
+          "prev_text": "Код заказа"
+        },
+        "candidates": [
+          {
+            "kind": "css",
+            "sel": "#open-target",
+            "matches": 1
+          }
+        ],
+        "fp": "sha1:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+      }
+    },
+    "dropped": null
+  },
+  {
+    "v": 1,
+    "id": "019b2dcd-9758-7007-8007-000000000007",
+    "seq": 6,
+    "ts": 1766000007000,
+    "session": "s_clip_01",
+    "process": "p_browser_01",
+    "take": 1,
+    "tab": 1,
+    "window": 1,
+    "frame": "f0",
+    "nav": "n_source",
+    "surface": "browser",
+    "type": "tab.open",
+    "data": {
+      "opened_tab": 2,
+      "cause": "user"
+    },
+    "dropped": null
+  },
+  {
+    "v": 1,
+    "id": "019b2dcd-9b40-7008-8008-000000000008",
+    "seq": 7,
+    "ts": 1766000008000,
+    "session": "s_clip_01",
+    "process": "p_browser_01",
+    "take": 1,
+    "tab": 1,
+    "window": 1,
+    "frame": "f0",
+    "nav": "n_source",
+    "surface": "browser",
+    "type": "tab.link",
+    "data": {
+      "source_tab": 1,
+      "target_tab": 2,
+      "link_id": "l_clip_01",
+      "relation": "clipboard-transfer",
+      "source_event": "019b2dcd-8f88-7005-8005-000000000005"
+    },
+    "dropped": null
+  },
+  {
+    "v": 1,
+    "id": "019b2dcd-9f28-7009-8009-000000000009",
+    "seq": 8,
+    "ts": 1766000009000,
+    "session": "s_clip_01",
+    "process": "p_browser_01",
+    "take": 1,
+    "tab": 2,
+    "window": 1,
+    "frame": "f0",
+    "nav": "n_target",
+    "surface": "browser",
+    "type": "tab.activate",
+    "data": {
+      "previous_tab": 1
+    },
+    "dropped": null
+  },
+  {
+    "v": 1,
+    "id": "019b2dcd-a11c-7000-8000-000000000021",
+    "seq": 9,
+    "ts": 1766000009500,
+    "session": "s_clip_01",
+    "process": "p_browser_01",
+    "take": 1,
+    "tab": 2,
+    "window": 1,
+    "frame": "f0",
+    "nav": "n_target",
+    "surface": "browser",
+    "type": "navigate",
+    "data": {
+      "url": "https://tracepack.test/clipboard-target.html",
+      "cause": "tab.open"
+    },
+    "dropped": null
+  },
+  {
+    "v": 1,
+    "id": "019b2dcd-a310-700a-800a-00000000000a",
+    "seq": 10,
+    "ts": 1766000010000,
+    "session": "s_clip_01",
+    "process": "p_browser_01",
+    "take": 1,
+    "tab": 2,
+    "window": 1,
+    "frame": "f0",
+    "nav": "n_target",
+    "surface": "browser",
+    "type": "clipboard.paste",
+    "data": {
+      "value": {
+        "raw_ref": null,
+        "hash": "hmac:1111111111111111111111111111111111111111111111111111111111111111",
+        "class": "plain",
+        "len": 9,
+        "origin": {
+          "kind": "clipboard",
+          "from": {
+            "tab": 1,
+            "event": "019b2dcd-8f88-7005-8005-000000000005",
+            "el_fp": "sha1:0123456789abcdef0123456789abcdef01234567"
+          }
+        }
+      },
+      "element": {
+        "tag": "input",
+        "role": "textbox",
+        "name": "Код заказа",
+        "text": null,
+        "attrs": {
+          "id": "target-code"
+        },
+        "path": "html > body > form > input#target-code",
+        "anchors": [
+          {
+            "kind": "id",
+            "sig": "target-code"
+          }
+        ],
+        "shadow": [],
+        "frame_chain": [],
+        "rect": [
+          24,
+          40,
+          320,
+          80
+        ],
+        "neighbors": {
+          "label": "Код заказа",
+          "prev_text": null
+        },
+        "candidates": [
+          {
+            "kind": "css",
+            "sel": "#target-code",
+            "matches": 1
+          }
+        ],
+        "fp": "sha1:2123456789abcdef0123456789abcdef01234567"
+      }
+    },
+    "dropped": null
+  },
+  {
+    "v": 1,
+    "id": "019b2dcd-a6f8-700b-800b-00000000000b",
+    "seq": 11,
+    "ts": 1766000011000,
+    "session": "s_clip_01",
+    "process": "p_browser_01",
+    "take": 1,
+    "tab": 2,
+    "window": 1,
+    "frame": "f0",
+    "nav": "n_target",
+    "surface": "browser",
+    "type": "state",
+    "data": {
+      "step": "019b2dcd-a310-700a-800a-00000000000a",
+      "url_before": "https://tracepack.test/clipboard-target.html",
+      "url_after": "https://tracepack.test/clipboard-target.html",
+      "appeared": [],
+      "disappeared": [],
+      "changed": [
+        {
+          "sig": "sha1:3123456789abcdef0123456789abcdef01234567",
+          "before": null,
+          "after": {
+            "raw_ref": null,
+            "hash": "hmac:1111111111111111111111111111111111111111111111111111111111111111",
+            "class": "plain",
+            "len": 9,
+            "origin": {
+              "kind": "clipboard",
+              "from": {
+                "tab": 1,
+                "event": "019b2dcd-8f88-7005-8005-000000000005",
+                "el_fp": "sha1:0123456789abcdef0123456789abcdef01234567"
+              }
+            }
+          }
+        }
+      ],
+      "settled_ms": 80,
+      "net_refs": [],
+      "truncated": false
+    },
+    "dropped": null
+  },
+  {
+    "v": 1,
+    "id": "019b2dcd-a8ec-7000-8000-000000000022",
+    "seq": 12,
+    "ts": 1766000011500,
+    "session": "s_clip_01",
+    "process": "p_browser_01",
+    "take": 1,
+    "tab": 2,
+    "window": 1,
+    "frame": "f0",
+    "nav": "n_target",
+    "surface": "browser",
+    "type": "click",
+    "data": {
+      "element": {
+        "tag": "button",
+        "role": "button",
+        "name": "Проверить код",
+        "text": "Проверить код",
+        "attrs": {
+          "id": "verify-code",
+          "data-testid": "verify-code"
+        },
+        "path": "html > body > form > button#verify-code",
+        "anchors": [],
+        "shadow": [],
+        "frame_chain": [],
+        "rect": [
+          210,
+          70,
+          120,
+          24
+        ],
+        "neighbors": {
+          "label": null,
+          "prev_text": "Код заказа"
+        },
+        "candidates": [
+          {
+            "kind": "testid",
+            "sel": "[data-testid=verify-code]",
+            "matches": 1
+          }
+        ],
+        "fp": "sha1:a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2"
+      }
+    },
+    "dropped": null
+  },
+  {
+    "v": 1,
+    "id": "019b2dcd-aa18-7000-8000-000000000023",
+    "seq": 13,
+    "ts": 1766000011800,
+    "session": "s_clip_01",
+    "process": "p_browser_01",
+    "take": 1,
+    "tab": 2,
+    "window": 1,
+    "frame": "f0",
+    "nav": "n_target",
+    "surface": "browser",
+    "type": "state",
+    "data": {
+      "step": "019b2dcd-a8ec-7000-8000-000000000022",
+      "url_before": "https://tracepack.test/clipboard-target.html",
+      "url_after": "https://tracepack.test/clipboard-target.html",
+      "appeared": [],
+      "disappeared": [],
+      "changed": [
+        {
+          "sig": "#code-status",
+          "before": "",
+          "after": "Код подтверждён"
+        }
+      ],
+      "settled_ms": 80,
+      "net_refs": [],
+      "truncated": false
+    },
+    "dropped": null
+  },
+  {
+    "v": 1,
+    "id": "019b2dcd-ae00-7000-8000-0000000000fe",
+    "seq": 14,
+    "ts": 1766000012800,
+    "session": "s_clip_01",
+    "process": "p_browser_01",
+    "take": 1,
+    "tab": 2,
+    "window": 1,
+    "frame": "f0",
+    "nav": "n_target",
+    "surface": "browser",
+    "type": "session.stop",
+    "data": {
+      "reason": "user"
+    },
+    "dropped": null
+  }
+]

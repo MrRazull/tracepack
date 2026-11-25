@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<title>Сложные элементы</title>
+<style>
+  section { margin-block: 12px }
+  iframe { width: 350px; height: 64px }
+  #virtual-list { height: 112px; width: 220px; overflow: auto; border: 1px solid }
+  #virtual-space { height: 5600px; position: relative }
+  #virtual-space button { position: absolute; left: 0; height: 28px }
+  #drag-item, #drop-zone { display: inline-block; padding: 12px; border: 1px solid }
+  #ime { min-height: 24px; width: 220px; border: 1px solid }
+</style>
+<h1>Сложные элементы</h1>
+<section><shadow-action></shadow-action></section>
+<section><iframe id="embedded" src="/frame.html" title="Фрейм заявки"></iframe></section>
+<section>
+  <div id="virtual-list" aria-label="Виртуальный список" role="list">
+    <div id="virtual-space"></div>
+  </div>
+  <output id="row-status"></output>
+</section>
+<section>
+  <div id="drag-item" draggable="true">Перетащить заявку</div>
+  <div id="drop-zone">Принять заявку</div>
+  <output id="drag-status"></output>
+</section>
+<section>
+  <label for="file-upload">Вложение</label>
+  <input id="file-upload" type="file" multiple>
+  <output id="upload-status"></output>
+</section>
+<section>
+  <label for="autocomplete">Регион</label>
+  <input id="autocomplete" aria-controls="suggestions" autocomplete="off">
+  <div id="suggestions"></div>
+</section>
+<section>
+  <label for="controlled">Промокод</label>
+  <input id="controlled">
+  <output id="controlled-status"></output>
+</section>
+<section>
+  <label id="ime-label">Редактор с IME</label>
+  <div id="ime" role="textbox" aria-labelledby="ime-label" contenteditable="true"></div>
+  <output id="ime-events"></output>
+</section>
+<script>
+  customElements.define('shadow-action', class extends HTMLElement {
+    constructor() {
+      super();
+      const root = this.attachShadow({ mode: 'open' });
+      const button = document.createElement('button');
+      button.textContent = 'Сохранить из shadow DOM';
+      const message = document.createElement('output');
+      message.id = 'shadow-status';
+      button.addEventListener('click', () => { message.textContent = 'Shadow сохранён'; });
+      root.append(button, message);
+    }
+  });
+
+  const list = document.querySelector('#virtual-list');
+  const space = document.querySelector('#virtual-space');
+  const rowStatus = document.querySelector('#row-status');
+  function drawRows() {
+    const first = Math.floor(list.scrollTop / 28);
+    const rows = [];
+    for (let index = first; index < Math.min(first + 6, 200); index += 1) {
+      const row = document.createElement('button');
+      row.textContent = 'Строка ' + (index + 1);
+      row.style.top = index * 28 + 'px';
+      row.addEventListener('click', () => { rowStatus.textContent = row.textContent; });
+      rows.push(row);
+    }
+    space.replaceChildren(...rows);
+  }
+  list.addEventListener('scroll', drawRows, { passive: true });
+  drawRows();
+
+  const dragged = document.querySelector('#drag-item');
+  const dropZone = document.querySelector('#drop-zone');
+  dragged.addEventListener('dragstart', (event) => event.dataTransfer.setData('text/plain', 'DEMO-4827'));
+  dropZone.addEventListener('dragover', (event) => event.preventDefault());
+  dropZone.addEventListener('drop', (event) => {
+    event.preventDefault();
+    document.querySelector('#drag-status').textContent = event.dataTransfer.getData('text/plain');
+  });
+
+  const upload = document.querySelector('#file-upload');
+  upload.addEventListener('change', () => {
+    document.querySelector('#upload-status').textContent = Array.from(upload.files, (file) => file.name).join(', ');
+  });
+
+  const autocomplete = document.querySelector('#autocomplete');
+  const suggestions = document.querySelector('#suggestions');
+  let debounce = 0;
+  let generation = 0;
+  autocomplete.addEventListener('input', () => {
+    clearTimeout(debounce);
+    const current = ++generation;
+    const query = autocomplete.value;
+    suggestions.replaceChildren();
+    if (!query) return;
+    debounce = setTimeout(async () => {
+      try {
+        const response = await fetch('/api/suggestions?q=' + encodeURIComponent(query));
+        if (!response.ok) throw new Error('Подсказки недоступны.');
+        const regions = await response.json();
+        if (current !== generation) return;
+        for (const region of regions) {
+          const choice = document.createElement('button');
+          choice.textContent = region;
+          choice.addEventListener('click', () => {
+            autocomplete.value = region;
+            suggestions.replaceChildren();
+          });
+          suggestions.append(choice);
+        }
+      } catch (error) {
+        if (current === generation) suggestions.textContent = 'Подсказки недоступны';
+      }
+    }, 120);
+  });
+
+  const controlled = document.querySelector('#controlled');
+  const controlledStatus = document.querySelector('#controlled-status');
+  let controlledValue = '';
+  controlled.addEventListener('input', () => {
+    controlledValue = controlled.value.toUpperCase();
+    controlled.value = controlledValue;
+    controlledStatus.textContent = controlledValue;
+  });
+
+  const editor = document.querySelector('#ime');
+  const imeEvents = document.querySelector('#ime-events');
+  for (const type of ['compositionstart', 'compositionupdate', 'compositionend', 'beforeinput']) {
+    editor.addEventListener(type, (event) => {
+      const detail = event.inputType === undefined ? event.type : event.type + ':' + event.inputType;
+      imeEvents.textContent += (imeEvents.textContent ? ' ' : '') + detail;
+    });
+  }
+</script>
+</html>
