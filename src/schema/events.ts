@@ -118,6 +118,28 @@ export interface NotificationData extends JsonObject {
 
 export type NetworkKind = "fetch" | "xhr" | "debugger";
 export type NetworkEffect = "read" | "mutating" | "unknown";
+export function networkTransportEffect(method: unknown): NetworkEffect {
+  if (typeof method !== "string" || method === "UNKNOWN" || !/^[A-Z][A-Z0-9_-]{0,31}$/.test(method)) return "unknown";
+  return ["GET", "HEAD", "OPTIONS"].includes(method) ? "read" : "mutating";
+}
+
+const networkCaptureStates = ["response", "opaque", "aborted", "failed", "inflight"] as const;
+export type NetworkCaptureState = (typeof networkCaptureStates)[number];
+export function isNetworkCaptureState(value: unknown): value is NetworkCaptureState {
+  return networkCaptureStates.some((state) => state === value);
+}
+export interface ResponseHeaders extends JsonObject {
+  "content-type"?: string;
+  "content-length"?: number;
+}
+
+export function isResponseHeaders(value: unknown): value is ResponseHeaders {
+  return isJsonObject(value) && Object.keys(value).every((key) => key === "content-type" || key === "content-length")
+    && (!own(value, "content-type") || (typeof value["content-type"] === "string" && value["content-type"].length <= 96
+      && /^[a-z][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/.test(value["content-type"])))
+    && (!own(value, "content-length") || isNonNegativeInteger(value["content-length"]));
+}
+
 const responseBodyStatuses = ["json_null", "empty", "captured", "truncated", "unavailable"] as const;
 export type ResponseBodyStatus = (typeof responseBodyStatuses)[number];
 
@@ -145,6 +167,11 @@ export interface NetworkData extends JsonObject {
   effect: NetworkEffect;
   response_body_status?: ResponseBodyStatus;
   request_url_exact?: boolean;
+  transport_effect?: NetworkEffect;
+  response_headers?: ResponseHeaders;
+  headers_at?: number;
+  redirected?: boolean;
+  capture_state?: NetworkCaptureState;
 }
 
 export interface BeforeInputData extends JsonObject {
@@ -481,6 +508,11 @@ export function isNetworkData(value: unknown): value is NetworkData {
     own(value, "initiator") && (value.initiator === null || isInitiator(value.initiator)) &&
     (!own(value, "response_body_status") || isResponseBodyStatus(value.response_body_status)) &&
     (!own(value, "request_url_exact") || typeof value.request_url_exact === "boolean") &&
+    (!own(value, "transport_effect") || ["read", "mutating", "unknown"].some((effect) => effect === value.transport_effect)) &&
+    (!own(value, "response_headers") || isResponseHeaders(value.response_headers)) &&
+    (!own(value, "headers_at") || isNonNegativeInteger(value.headers_at)) &&
+    (!own(value, "redirected") || typeof value.redirected === "boolean") &&
+    (!own(value, "capture_state") || isNetworkCaptureState(value.capture_state)) &&
     own(value, "effect") && typeof value.effect === "string" && ["read", "mutating", "unknown"].includes(value.effect);
 }
 

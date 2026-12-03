@@ -99,18 +99,14 @@ function localPath(element: Element, root: Element): string {
 }
 
 function interesting(element: Element): boolean {
-  if (isEditable(element)) return false;
-  const tag = element.tagName.toLowerCase();
-  return ['a', 'button', 'details', 'dialog', 'summary'].includes(tag)
-    || element.hasAttribute('aria-live')
-    || ['alert', 'status', 'dialog', 'button', 'link', 'tab', 'menuitem'].includes(element.getAttribute('role') ?? '')
-    || ['aria-expanded', 'aria-pressed', 'aria-selected', 'aria-busy', 'data-state'].some((key) => element.hasAttribute(key));
+  return element.matches('a,button,details,dialog,summary,[aria-live],[role="alert"],[role="status"],[role="dialog"],[role="button"],[role="link"],[role="tab"],[role="menuitem"],[aria-expanded],[aria-pressed],[aria-selected],[aria-busy],[data-state]')
+    && !isEditable(element);
 }
 
 function stableIdentity(element: Element, root: Element, dropped: DropBag): string {
   const tag = element.tagName.toLowerCase();
-  const testId = safeMetadataText(element.getAttribute('data-testid'), 72, dropped);
-  const id = safeMetadataText(element.id, 72, dropped);
+  const testId = safeMetadataText(element.getAttribute('data-testid'), 72, dropped, { name: 'id' });
+  const id = safeMetadataText(element.id, 72, dropped, { name: 'id' });
   const name = safeMetadataText(element.getAttribute('name'), 72, dropped);
   return `${tag}|${testId ? `testid=${testId}` : ''}|${id ? `id=${id}` : ''}|${name ? `name=${name}` : ''}|${localPath(element, root)}`;
 }
@@ -149,7 +145,7 @@ function safeDocumentUrl(document: Document, dropped: DropBag): { url: string; t
   return { url, truncated: false };
 }
 
-export function takeStateSnapshot(document: Document, target: Element | null, dropped: DropBag): StateSnapshot {
+export function takeStateSnapshot(document: Document, target: Element | null, dropped: DropBag, visitedElements?: Element[]): StateSnapshot {
   const entries = new Map<string, string>();
   const root = stateRoot(document, target);
   const safeUrlResult = safeDocumentUrl(document, dropped);
@@ -167,6 +163,7 @@ export function takeStateSnapshot(document: Document, target: Element | null, dr
     seen.add(item.element);
     visited += 1;
     const { element, depth } = item;
+    visitedElements?.push(element);
     if (interesting(element)) {
       const identity = stableIdentity(element, root, dropped);
       const sig = sha1Fingerprint(identity);
@@ -208,26 +205,52 @@ export function takeStateSnapshot(document: Document, target: Element | null, dr
   return { entries, url: safeUrlResult.url, truncated, omitted };
 }
 
-function trimState(data: StateData): { data: StateData; omitted: number } {
-  let omitted = 0;
-  const mutable = {
-    ...data,
-    appeared: [...data.appeared],
-    disappeared: [...data.disappeared],
-    changed: [...data.changed],
+/** До изменения DOM повторно отдаёт тот же срез с его маркерами потерь. */
+export function stateSnapshotReader(document: Document, revision: () => number): (target: Element | null, dropped: DropBag) => StateSnapshot {
+  type Entry = { snapshot: StateSnapshot; visited: Element[]; marks: Map<string, number>; url: string; designMode: string };
+  const cache = new Map<Element | null, Entry>();
+  let generation = -1;
+  return (target, dropped) => {
+    const now = revision();
+    if (now !== generation) { cache.clear(); generation = now; }
+    const key = target ?? document.documentElement;
+    if (!key || key.getRootNode() !== document) return takeStateSnapshot(document, target, dropped);
+    const prior = cache.get(target);
+    // attachShadow не создаёт MutationRecord. При появлении или наличии открытого корня всегда перечитываем срез.
+    if (prior && prior.url === document.URL && prior.designMode === document.designMode && !prior.visited.some((element) => element.shadowRoot)) {
+      for (const [kind, count] of prior.marks) dropped.add(kind, count);
+      return prior.snapshot;
+    }
+    const visited: Element[] = [];
+    const marks = new Map<string, number>();
+    const snapshot = takeStateSnapshot(document, target, { add(kind, count = 1) {
+      marks.set(kind, (marks.get(kind) ?? 0) + count);
+      dropped.add(kind, count);
+    }, flush() { dropped.flush(); } }, visited);
+    if (!visited.some((element) => element.shadowRoot)) {
+      if (cache.size >= 8) cache.delete(cache.keys().next().value!);
+      cache.set(target, { snapshot, visited, marks, url: document.URL, designMode: document.designMode });
+    } else cache.delete(target);
+    return snapshot;
   };
-  while (utf8ByteLength(JSON.stringify(mutable)) > CAPTURE_LIMITS.stateBytes) {
-    mutable.truncated = true;
-    if (mutable.changed.length > 0) mutable.changed.pop();
-    else if (mutable.appeared.length > 0) mutable.appeared.pop();
-    else if (mutable.disappeared.length > 0) mutable.disappeared.pop();
-    else if (mutable.url_after.length > 80) mutable.url_after = mutable.url_after.slice(0, 80);
-    else if (mutable.url_before.length > 80) mutable.url_before = mutable.url_before.slice(0, 80);
+}
+
+function trimState(data: StateData): number {
+  let omitted = 0;
+  let bytes = utf8ByteLength(JSON.stringify(data));
+  while (bytes > CAPTURE_LIMITS.stateBytes) {
+    data.truncated = true;
+    if (data.changed.length > 0) data.changed.pop();
+    else if (data.appeared.length > 0) data.appeared.pop();
+    else if (data.disappeared.length > 0) data.disappeared.pop();
+    else if (data.url_after.length > 80) data.url_after = data.url_after.slice(0, 80);
+    else if (data.url_before.length > 80) data.url_before = data.url_before.slice(0, 80);
     else break;
     omitted += 1;
+    bytes = utf8ByteLength(JSON.stringify(data));
   }
-  assertArtifactBudget('stateBytes', utf8ByteLength(JSON.stringify(mutable)));
-  return { data: mutable, omitted };
+  assertArtifactBudget('stateBytes', bytes);
+  return omitted;
 }
 
 export function diffState(
@@ -252,27 +275,20 @@ export function diffState(
   appeared.sort();
   disappeared.sort();
   changed.sort((left, right) => left.sig.localeCompare(right.sig));
-  const entries = [...appeared.map((sig) => ({ kind: 'appeared' as const, sig })),
-    ...disappeared.map((sig) => ({ kind: 'disappeared' as const, sig })),
-    ...changed.map((item) => ({ kind: 'changed' as const, item }))];
-  const kept = entries.slice(0, CAPTURE_LIMITS.stateAnchors);
-  omitted += Math.max(0, entries.length - kept.length);
+  const anchors = CAPTURE_LIMITS.stateAnchors;
+  omitted += Math.max(0, appeared.length + disappeared.length + changed.length - anchors);
   const data: StateData = {
     step,
     url_before: before.url,
     url_after: after.url,
-    appeared: kept.filter((entry) => entry.kind === 'appeared').map((entry) => entry.sig),
-    disappeared: kept.filter((entry) => entry.kind === 'disappeared').map((entry) => entry.sig),
-    changed: kept.filter((entry): entry is { kind: 'changed'; item: StateData['changed'][number] } => entry.kind === 'changed').map((entry) => entry.item),
+    appeared: appeared.slice(0, anchors),
+    disappeared: disappeared.slice(0, Math.max(0, anchors - appeared.length)),
+    changed: changed.slice(0, Math.max(0, anchors - appeared.length - disappeared.length)),
     settled_ms: Math.max(0, settledMs),
     net_refs: [],
     truncated: before.truncated || after.truncated || omitted > 0,
   };
-  const trimmed = trimState(data);
-  if (trimmed.omitted > 0) {
-    omitted += trimmed.omitted;
-    trimmed.data.truncated = true;
-  }
+  omitted += trimState(data);
   if (omitted > 0) dropped.add('state.truncated', omitted);
-  return trimmed.data;
+  return data;
 }

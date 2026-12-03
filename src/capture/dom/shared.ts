@@ -1,10 +1,12 @@
 import { uuidv7 } from '../../core/ids.js';
+import { isPasswordField, REDACTED, type ValueContext } from '../../core/privacy.js';
 import { safeText } from '../privacy.js';
 import type { EventOrigin } from '../../schema/events.js';
 import type { DomCaptureOptions, LocalRecord, LocalValue } from '../protocol.js';
 
 export const MAX_VALUE_BYTES = 16 * 1024;
-export const REDACTED_TEXT = '[redacted]';
+export const REDACTED_TEXT = REDACTED;
+const encoder = new TextEncoder();
 
 export interface DropBag {
   add(kind: string, count?: number): void;
@@ -12,13 +14,15 @@ export interface DropBag {
 }
 
 export function createDropBag(emit: DomCaptureOptions['emit']): DropBag {
-  const pending = new Map<string, number>();
+  let pending: Map<string, number> | undefined;
   return {
     add(kind, count = 1) {
       if (count <= 0) return;
+      pending ??= new Map();
       pending.set(kind, (pending.get(kind) ?? 0) + count);
     },
     flush() {
+      if (!pending) return;
       for (const [kind, count] of pending) {
         emit({ id: uuidv7(), ts: Date.now(), type: 'dropped', data: { count, kind } });
       }
@@ -44,26 +48,19 @@ export function emitRecord(
   return id;
 }
 
-export function safeMetadataText(value: string | null | undefined, max: number, dropped?: DropBag): string | null {
+export function safeMetadataText(value: string | null | undefined, max: number, dropped?: DropBag, context?: ValueContext): string | null {
   if (value === null || value === undefined || value.length === 0) return null;
-  const normalized = value.replace(/\s+/gu, ' ').trim();
-  if (normalized.length === 0) return null;
-  const cleaned = safeText(normalized, max);
+  const cleaned = safeText(value, max, context);
+  if (cleaned.includes(REDACTED_TEXT)) dropped?.add('privacy.metadata');
   if (cleaned === REDACTED_TEXT) {
-    dropped?.add('privacy.metadata');
     return null;
   }
-  if (normalized.length > max) dropped?.add('metadata.truncated');
+  if (value.length > max && value.replace(/\s+/gu, ' ').trim().length > max) dropped?.add('metadata.truncated');
   return cleaned || null;
 }
 
 export function utf8ByteLength(value: string): number {
-  let bytes = 0;
-  for (const char of value) {
-    const code = char.codePointAt(0) ?? 0;
-    bytes += code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code <= 0xffff ? 3 : 4;
-  }
-  return bytes;
+  return encoder.encode(value).byteLength;
 }
 
 export interface TruncatedText {
@@ -72,6 +69,7 @@ export interface TruncatedText {
 }
 
 export function capUtf8(value: string, maxBytes = MAX_VALUE_BYTES): TruncatedText {
+  if (value.length * 3 <= maxBytes) return { value, truncated: false };
   let bytes = 0;
   let end = 0;
   for (const char of value) {
@@ -130,8 +128,7 @@ export function privacyTarget(element: Element): PrivacyTarget {
   const name = element.getAttribute('name') ?? element.id ?? undefined;
   const inputType = input?.type.toLowerCase();
   const autocomplete = element.getAttribute('autocomplete')?.toLowerCase() ?? undefined;
-  const password = inputType === 'password' || /(?:^|\s)(?:current|new)-password(?:$|\s)/i.test(autocomplete ?? '')
-    || /(?:^|\W|_)(?:password|passwd)(?:$|\W|_)/i.test(name ?? '');
+  const password = isPasswordField(name ?? '', inputType, autocomplete);
   const context = {
     surface: 'field' as const,
     ...(name ? { name: safeMetadataText(name, 96) ?? 'field' } : {}),

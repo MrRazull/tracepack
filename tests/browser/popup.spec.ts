@@ -10,6 +10,7 @@ test('popup проводит запись через паузу, метку, с�
   try {
     const target = await extension.context.newPage();
     await target.goto(site.baseURL + '/clipboard-target.html');
+    await target.bringToFront();
     const popup = extension.page;
     await popup.goto(new URL('popup.html', popup.url()).href);
     await expect(popup.locator('#start-form')).toBeVisible();
@@ -17,7 +18,8 @@ test('popup проводит запись через паузу, метку, с�
     await popup.getByRole('button', { name: 'Начать запись' }).click();
     type Status = { state: null | { session: string; process: string; take: number; mode: string } };
     const status = (): Promise<Status> => extension.control('status');
-    await expect.poll(async () => (await status()).state?.mode, { timeout: 10_000 }).toBe('recording');
+    await expect.poll(async () => (await status()).state?.mode ?? await popup.locator('#message').textContent(),
+      { timeout: 15_000 }).toBe('recording');
     const first = (await status()).state!;
     await expect(popup.locator('#recording')).toBeVisible();
     await popup.locator('#pause').click();

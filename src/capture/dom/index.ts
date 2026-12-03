@@ -1,8 +1,8 @@
 import { uuidv7 } from '../../core/ids.js';
+import { classifyValue } from '../../core/privacy.js';
 import type { ElementFingerprint, EventOrigin, JsonObject } from '../../schema/events.js';
 import type { DomCaptureOptions, LocalValue } from '../protocol.js';
-import { safeText } from '../privacy.js';
-import { safeUrl } from '../privacy.js';
+import { safeText, safeUrl } from '../privacy.js';
 import { fingerprintReader } from './fingerprint.js';
 import {
   createDropBag,
@@ -16,7 +16,7 @@ import {
   shortOrigin,
   type DropBag,
 } from './shared.js';
-import { diffState, takeStateSnapshot, type StateSnapshot } from './state.js';
+import { diffState, stateSnapshotReader, type StateSnapshot } from './state.js';
 import { startNotificationCapture } from './notifications.js';
 
 const STATE_SETTLE_MS = 180;
@@ -114,6 +114,15 @@ function fileList(input: FileList | null): File[] {
   return files;
 }
 
+function rangeLimits(input: HTMLInputElement): JsonObject {
+  const number = (attribute: string, fallback: number): number => {
+    const parsed = Number(attribute);
+    return /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?$/i.test(attribute) && Number.isFinite(parsed) ? parsed : fallback;
+  };
+  const step = number(input.step, 1);
+  return { min: number(input.min, 0), max: number(input.max, 100), step: input.step.toLowerCase() === 'any' ? 'any' : step > 0 ? step : 1 };
+}
+
 function addFileValues(
   files: File[],
   data: JsonObject,
@@ -123,8 +132,7 @@ function addFileValues(
   const privacy = privacyTarget(element);
   const values: LocalValue[] = [];
   const fileData = files.map((file, index) => {
-    const cleanedName = safeText(file.name, 96);
-    const nameIsSafe = cleanedName !== '[redacted]' && file.name.length <= 96;
+    const nameIsSafe = file.name.length <= 96 && classifyValue(file.name).class === 'plain';
     values.push(makeLocalValue({
       raw: file.name,
       path: ['files', String(index), 'name'],
@@ -156,10 +164,21 @@ export function startDomCapture(options: DomCaptureOptions): () => void {
   let active = true;
   const beforeInputs = new WeakMap<Element, BeforeInputInfo>();
   const fingerprints = fingerprintReader(doc, options);
+  const snapshotBefore = stateSnapshotReader(doc, fingerprints.revision);
   const pendingStates = new Set<PendingState>();
   const inputStates = new WeakMap<Element, PendingState>();
   const cleanup: Array<() => void> = [];
   const notifications = startNotificationCapture(doc, options);
+  let rangeGesture: { target: HTMLInputElement; pointer: number; change: string | null } | null = null;
+  const onPointerDown = (event: PointerEvent): void => {
+    const target = eventElement(event);
+    rangeGesture = event.isTrusted && target instanceof HTMLInputElement && target.type === 'range'
+      ? { target, pointer: event.pointerId, change: null } : null;
+  };
+  const cancelGesture = (): void => { rangeGesture = null; };
+  doc.addEventListener('pointerdown', onPointerDown, { capture: true, passive: true });
+  doc.addEventListener('pointercancel', cancelGesture, { capture: true, passive: true });
+  cleanup.push(() => doc.removeEventListener('pointerdown', onPointerDown, true), () => doc.removeEventListener('pointercancel', cancelGesture, true));
 
   const emitActionRecord = (type: string, data: JsonObject, values?: LocalValue[]): string => {
     const id = emitRecord(options, type, data, values);
@@ -175,7 +194,7 @@ export function startDomCapture(options: DomCaptureOptions): () => void {
   const emitState = (pending: PendingState): void => {
     if (!active) return;
     const dropped = createDropBag(options.emit);
-    const after = takeStateSnapshot(doc, pending.target, dropped);
+    const after = snapshotBefore(pending.target, dropped);
     const elapsed = Date.now() - pending.lastAt;
     const data = diffState(pending.actionId, pending.before, after, elapsed, dropped);
     emitRecord(options, 'state', data as unknown as JsonObject);
@@ -236,7 +255,6 @@ export function startDomCapture(options: DomCaptureOptions): () => void {
     armState(pending);
   };
 
-  const snapshotBefore = (target: Element | null, dropped: DropBag): StateSnapshot => takeStateSnapshot(doc, target, dropped);
   const inputBaseline = (target: Element, dropped: DropBag): StateSnapshot => {
     const prior = inputStates.get(target);
     return prior && Date.now() - prior.startedAt < 800 ? prior.before : snapshotBefore(target, dropped);
@@ -269,6 +287,9 @@ export function startDomCapture(options: DomCaptureOptions): () => void {
     const dropped = createDropBag(options.emit);
     const before = snapshotBefore(target, dropped);
     const data: JsonObject = { button: (event as MouseEvent).button, detail: (event as MouseEvent).detail };
+    if (rangeGesture?.change && rangeGesture.target === target && event.isTrusted && (event as MouseEvent).detail > 0
+      && (!(event instanceof PointerEvent) || event.pointerId === rangeGesture.pointer)) data.range_change = rangeGesture.change;
+    rangeGesture = null;
     if (target) data.element = fingerprints.read(target, dropped);
     const id = emitActionRecord('click', data, undefined);
     dropped.flush();
@@ -336,16 +357,23 @@ export function startDomCapture(options: DomCaptureOptions): () => void {
 
   addListener('change', (event) => {
     const target = eventElement(event);
-    if (!target || target.tagName.toLowerCase() !== 'select') return;
+    if (target instanceof HTMLInputElement && target.type === 'file') {
+      handleUpload(target, target.files);
+      return;
+    }
+    const range = target instanceof HTMLInputElement && target.type === 'range' ? target : null;
+    if (!target || (!range && !(target instanceof HTMLSelectElement))) return;
     const dropped = createDropBag(options.emit);
     const before = snapshotBefore(target, dropped);
     const privacy = privacyTarget(target);
     const values: LocalValue[] = [];
-    const data: JsonObject = { value: null, selected_count: 0 };
+    const data: JsonObject = range ? { value: null, range: rangeLimits(range) } : { value: null, selected_count: 0 };
     if (privacy.password) {
       data.privacy = { password: true };
       values.push(makeLocalValue({ raw: '', path: ['value'], origin: shortOrigin('select'), context: privacy.context, retainRaw: false }, dropped));
       dropped.add('privacy.password');
+    } else if (range) {
+      values.push(makeLocalValue({ raw: range.value, path: ['value'], origin: shortOrigin('select'), context: privacy.context }, dropped));
     } else {
       const select = target as HTMLSelectElement;
       const selected = Array.from(select.selectedOptions).slice(0, 50).map((option) => option.value);
@@ -355,6 +383,7 @@ export function startDomCapture(options: DomCaptureOptions): () => void {
     }
     data.element = fingerprints.read(target, dropped);
     const id = emitActionRecord('select', data, values);
+    if (rangeGesture && rangeGesture.target === range && event.isTrusted) rangeGesture.change = id;
     dropped.flush();
     scheduleState(id, target, before);
   });
@@ -377,6 +406,7 @@ export function startDomCapture(options: DomCaptureOptions): () => void {
   });
 
   addListener('keydown', (event) => {
+    rangeGesture = null;
     const keyEvent = event as KeyboardEvent;
     let target = actionElement(event);
     if (!target || ['html', 'body'].includes(target.tagName.toLowerCase())) target = doc.activeElement;
@@ -486,23 +516,18 @@ export function startDomCapture(options: DomCaptureOptions): () => void {
   addListener('compositionupdate', (event) => handleComposition(event, 'update'));
   addListener('compositionend', (event) => handleComposition(event, 'end'));
 
-  const handleUpload = (element: Element, files: File[], prior?: { before: StateSnapshot; fingerprint: ElementFingerprint }): void => {
+  function handleUpload(element: Element, list: FileList | null, prior?: { before: StateSnapshot; fingerprint: ElementFingerprint }): void {
     const dropped = createDropBag(options.emit);
     const before = prior?.before ?? snapshotBefore(element, dropped);
-    const data: JsonObject = { files: [], element: prior?.fingerprint ?? fingerprints.read(element, dropped) };
-    const values = addFileValues(files.slice(0, 20), data, dropped, element);
-    if (files.length > 20) dropped.add('upload.truncated', files.length - 20);
+    const count = list?.length ?? 0;
+    const data: JsonObject = { files: [], file_count: count, element: prior?.fingerprint ?? fingerprints.read(element, dropped) };
+    const files = fileList(list);
+    const values = addFileValues(files, data, dropped, element);
+    if (count > files.length) dropped.add('upload.truncated', count - files.length);
     const id = emitActionRecord('upload', data, values);
     dropped.flush();
     scheduleState(id, element, before);
-  };
-
-  addListener('change', (event) => {
-    const target = eventElement(event);
-    if (target?.tagName.toLowerCase() === 'input' && (target as HTMLInputElement).type.toLowerCase() === 'file') {
-      handleUpload(target, fileList((target as HTMLInputElement).files));
-    }
-  });
+  }
 
   addListener('dragstart', (event) => {
     const target = actionElement(event);
@@ -531,8 +556,7 @@ export function startDomCapture(options: DomCaptureOptions): () => void {
     const id = emitActionRecord('drag.drop', data, undefined);
     dropped.flush();
     scheduleState(id, target, before);
-    const files = fileList(transfer?.files ?? null);
-    if (files.length > 0) handleUpload(target, files, { before, fingerprint });
+    if (transfer?.files.length) handleUpload(target, transfer.files, { before, fingerprint });
   });
 
   return () => {

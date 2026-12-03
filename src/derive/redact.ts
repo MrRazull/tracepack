@@ -1,9 +1,9 @@
-import { allowsCapture, isCredentialKey, safeUrl } from '../capture/privacy.js';
-import { classifyValue } from '../core/privacy.js';
+import { allowsCapture, isCredentialKey, publicMetadataKey, redactMetadataText, safeUrl } from '../capture/privacy.js';
+import { REDACTED } from '../core/privacy.js';
 import { isElementFingerprint, isStateData, isValueRef } from '../schema/events.js';
 import type { JsonValue, TraceEvent } from '../schema/events.js';
 
-const redacted = '[redacted]';
+const redacted = REDACTED;
 const privateMaterial = /^(?:raw|plaintext|password|preview|sample|example)$/i;
 const personLabel = /^(?:email|phone|passport|ssn|address|full[-_]?name|first[-_]?name|last[-_]?name)$/i;
 type RedactContext = 'normal' | 'element-name' | 'element-attrs' | 'element-anchors' | 'element-anchor'
@@ -31,12 +31,11 @@ function isStateChangedAnchor(value: JsonValue): boolean {
 
 function redactValue(value: JsonValue, field: string, context: RedactContext): JsonValue {
   if (typeof value === 'string') {
-    if (/^https?:\/\//i.test(value)) return allowsCapture(value) ? safeUrl(value) : redacted;
+    if (/^https?:\/\/\S+$/i.test(value)) return allowsCapture(value) ? safeUrl(value) : redacted;
     if (/^data:/i.test(value)) return redacted;
     const structuralText = context === 'element-name' || context === 'element-attrs' || context === 'structural-sig';
-    const classification = structuralText ? classifyValue(value) : classifyValue(value, { name: field });
-    if ((!structuralText && personLabel.test(field)) || classification.class !== 'plain') return redacted;
-    return value;
+    if (!structuralText && personLabel.test(field)) return redacted;
+    return redactMetadataText(value, structuralText && field !== 'id' && field !== 'data-testid' ? undefined : { name: field });
   }
   if (value === null || typeof value !== 'object') return value;
   if (Array.isArray(value)) {
@@ -49,7 +48,7 @@ function redactValue(value: JsonValue, field: string, context: RedactContext): J
   const privateValue = isValueRef(value) && value.class !== 'plain';
   const structuralSig = (context === 'element-anchor' && isElementAnchor(value))
     || (context === 'state-anchor' && isStateChangedAnchor(value));
-  return Object.fromEntries(Object.entries(value).map(([key, item]) => {
+  return Object.fromEntries(Object.entries(value).filter(([key]) => publicMetadataKey(key)).map(([key, item]) => {
     const credential = isCredentialKey(key) && !(key === 'sig' && structuralSig);
     const mask = credential || /^(?:raw|plaintext)$/i.test(key) || (privateValue && privateMaterial.test(key));
     const childContext: RedactContext = key === 'sig' && structuralSig ? 'structural-sig'

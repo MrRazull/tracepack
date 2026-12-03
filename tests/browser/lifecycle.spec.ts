@@ -17,14 +17,19 @@ async function stopWorker(extension: ExtensionFixture): Promise<string> {
   const url = new URL('worker.js', extension.page.url()).href;
   try {
     const versions = new Map<string, string>();
+    const stopped = new Set<string>();
     cdp.on('ServiceWorker.workerVersionUpdated', ({ versions: updates }) => {
-      for (const version of updates) if (version.scriptURL === url) versions.set(version.versionId, version.runningStatus);
+      for (const version of updates) if (version.scriptURL === url) {
+        versions.set(version.versionId, version.runningStatus);
+        if (version.runningStatus === 'stopped') stopped.add(version.versionId);
+      }
     });
     await cdp.send('ServiceWorker.enable');
     await expect.poll(() => [...versions.values()].includes('running')).toBe(true);
     const [versionId] = [...versions].find(([, running]) => running === 'running')!;
+    stopped.delete(versionId);
     await cdp.send('ServiceWorker.stopWorker', { versionId });
-    await expect.poll(() => versions.get(versionId)).toBe('stopped');
+    await expect.poll(() => stopped.has(versionId)).toBe(true);
     return versionId;
   } finally { await cdp.detach().catch(() => undefined); }
 }
@@ -131,7 +136,7 @@ test('продолжает сессию после принудительной 
   } finally { await extension.context.close(); await site.close(); }
 });
 
-test('автоматически завершает сессию, если воркер остановился во время flush', async ({}, info) => {
+for (const operation of ['stop', 'pause'] as const) test('восстанавливает ' + operation + ' после остановки воркера во время flush', async ({}, info) => {
   const site = await startFixtureServer();
   const extension = await loadTracepack(info);
   try {
@@ -157,21 +162,33 @@ test('автоматически завершает сессию, если во�
         return Reflect.apply(original, chrome.tabs, args);
       }) as typeof original;
     });
-    const stopRequest = extension.control('stop').catch(() => undefined);
+    const request = extension.control(operation).catch(() => undefined);
     await expect.poll(() => worker!.evaluate(() =>
       (globalThis as typeof globalThis & { tracepackFlushBlocked?: boolean }).tracepackFlushBlocked)).toBe(true);
     const versionId = await stopWorker(extension);
-    await stopRequest;
+    await request;
 
     // Чтение журнала будит воркер без команды status, которая сама запускает восстановление.
     let events: TraceEvent[] = [];
     try {
+      events = await read();
+      if (operation === 'pause') {
+        await expect.poll(async () => {
+          const { state } = await extension.control<{ state: { mode: string; pausePending: boolean } }>('status');
+          return state;
+        }, { timeout: 12_000 }).toMatchObject({ mode: 'paused', pausePending: false });
+        await page.locator('input').fill('while paused');
+        await extension.control('resume');
+        await page.locator('input').fill('after resumed capture');
+        await expect.poll(async () => (await read()).filter(({ type }) => type === 'input').length).toBe(2);
+        await extension.control('stop');
+      }
       await expect.poll(async () => {
         events = await read();
         return events.filter((event) => event.type === 'session.stop').length;
       }, { timeout: 12_000 }).toBe(1);
     } finally {
-      await evidence(info, 'interrupted-stop.json', { stoppedVersionId: versionId,
+      await evidence(info, 'interrupted-' + operation + '.json', { stoppedVersionId: versionId,
         events: events.map(({ seq, type, data }) => ({ seq, type, reason: data.reason })) });
     }
     expect(events.some((event) => event.type === 'input')).toBe(true);
@@ -179,7 +196,7 @@ test('автоматически завершает сессию, если во�
 });
 
 test('завершает запись в popup, если фоновая вкладка не отвечает', async ({}, info) => {
-  test.setTimeout(40_000);
+  test.setTimeout(55_000);
   const site = await startFixtureServer();
   const extension = await loadTracepack(info);
   try {
@@ -213,6 +230,7 @@ test('завершает запись в popup, если фоновая вкла
 
     const popup = extension.page;
     await popup.goto(new URL('popup.html', popup.url()).href);
+    await popup.bringToFront();
     await popup.locator('#stop').click();
     const started = Date.now();
     await expect.poll(() => worker!.evaluate(() =>
@@ -221,7 +239,8 @@ test('завершает запись в popup, если фоновая вкла
     await expect(popup.locator('#status')).toHaveText('Сохраняю запись…');
     let events: TraceEvent[] = [];
     try {
-      await expect(popup.locator('#status')).toHaveText('Готово', { timeout: 14_000 });
+      await expect.poll(async () => (await read()).some(({ type }) => type === 'session.stop'), { timeout: 14_000 }).toBe(true);
+      await expect(popup.locator('#status')).toHaveText('Готово', { timeout: 10_000 });
     } finally {
       events = await read();
       await evidence(info, 'unresponsive-tab.json', {

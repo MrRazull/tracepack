@@ -1,6 +1,6 @@
 {
   "name": "tracepack",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "private": true,
   "type": "module",
   "engines": {
@@ -11,6 +11,7 @@
     "build": "npm run typecheck && node scripts/build.mjs",
     "test": "vitest run",
     "test:browser": "playwright test",
+    "test:benchmark": "node scripts/benchmark.mjs",
     "test:acceptance": "playwright test tests/browser/replay.spec.ts --repeat-each=10",
     "fixtures:bundle": "node scripts/fixture-bundles.mjs"
   },

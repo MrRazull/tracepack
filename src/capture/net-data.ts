@@ -1,7 +1,8 @@
 import { CAPTURE_LIMITS } from '../core/budget.js';
 import { uuidv7 } from '../core/ids.js';
 import { classifyValue } from '../core/privacy.js';
-import type { JsonObject, JsonValue } from '../schema/events.js';
+import { isNetworkCaptureState, isResponseHeaders, networkTransportEffect } from '../schema/events.js';
+import type { JsonObject, JsonValue, NetworkCaptureState, ResponseHeaders } from '../schema/events.js';
 import { isCredentialKey, safeText, safeUrl } from './privacy.js';
 import type { LocalRecord, LocalValue } from './protocol.js';
 
@@ -22,6 +23,10 @@ export interface WireNetwork {
   response: WireBody | null;
   responseOutcome?: 'empty' | 'unavailable';
   requestUrlExact?: boolean;
+  headers?: ResponseHeaders;
+  headersAt?: number;
+  redirected?: boolean;
+  captureState?: NetworkCaptureState;
   losses: string[];
 }
 
@@ -34,10 +39,27 @@ interface BodyShape {
   status: 'json_null' | 'empty' | 'captured' | 'truncated' | 'unavailable';
 }
 
+interface BodyNode { clean: JsonValue; shape: JsonValue; omitted?: true; }
+
 const encoder = new TextEncoder();
 const bodyCap = CAPTURE_LIMITS.bodyBytes;
 
 export const isTextBody = (type: string): boolean => /(?:json|x-www-form-urlencoded|^text\/plain\b)/i.test(type);
+
+/** У ответа берём только MIME без параметров и длину. Списки заголовков, cookies и Location не копируем. */
+export function responseHeaders(contentType: unknown, length: unknown): ResponseHeaders {
+  const headers: ResponseHeaders = {};
+  const type = typeof contentType === 'string' ? contentType.split(';', 1)[0]!.trim().toLowerCase() : '';
+  if (type && safeText(type, 96) === type && isResponseHeaders({ 'content-type': type })) headers['content-type'] = type;
+  if (typeof length === 'string' && /^\d{1,16}$/.test(length) && Number.isSafeInteger(Number(length))) {
+    headers['content-length'] = Number(length);
+  }
+  return headers;
+}
+
+export function bodylessResponse(method: string, status: number | null): boolean {
+  return status !== null && (method === 'HEAD' || [204, 205, 304].includes(status));
+}
 
 /** Проверяет, что нормализация и фильтрация сохранили полный HTTP-адрес. */
 export function isExactRequestUrl(input: string, recordedUrl?: string, base?: string): boolean {
@@ -91,10 +113,7 @@ function inspectBody(body: WireBody | null): BodyShape {
     paths: [], shape: {}, text: null, leaves: [], truncated: body?.truncated === true, status: 'unavailable',
   };
   if (!body) return result;
-  if (body.truncated) {
-    result.status = 'truncated';
-    return result;
-  }
+  if (body.truncated) result.status = 'truncated';
   if (body.text === null || !isTextBody(body.type)) return result;
   const observedEmpty = body.text.length === 0;
   let source: unknown = body.text;
@@ -108,31 +127,59 @@ function inspectBody(body: WireBody | null): BodyShape {
     return result;
   }
 
+  return inspectValue(source, /json/i.test(body.type), observedEmpty, result);
+}
+
+function inspectValue(source: unknown, json: boolean, observedEmpty: boolean, result: BodyShape): BodyShape {
   let remaining = 128;
-  const read = (value: unknown, path: string, jsonPath: string, key: string, depth: number): { clean: JsonValue; shape: JsonValue } => {
+  let fields = 128;
+  let bytes = bodyCap;
+  const omitted = (): BodyNode => {
+    result.truncated = true;
+    return { clean: null, shape: 'omitted', omitted: true };
+  };
+  const read = (value: unknown, path: string, jsonPath: string, key: string, depth: number): BodyNode => {
     remaining -= 1;
-    if (remaining < 0 || depth > 8) {
-      result.truncated = true;
-      return { clean: null, shape: 'omitted' };
-    }
+    if (remaining < 0 || depth > 8) return omitted();
     if (Array.isArray(value)) {
-      const entries = value.slice(0, 12).map((item, index) => read(item, path + '[]', jsonPath + '[' + index + ']', key, depth + 1));
+      const entries = [];
+      for (let index = 0; index < Math.min(value.length, 12) && remaining > 0; index += 1) {
+        const descriptor = Object.getOwnPropertyDescriptor(value, index);
+        const entry = descriptor && 'value' in descriptor
+          ? read(descriptor.value, path + '[]', jsonPath + '[' + index + ']', key, depth + 1) : omitted();
+        if (entry.omitted) break;
+        entries.push(entry);
+      }
       if (entries.length !== value.length) result.truncated = true;
       return { clean: entries.map((entry) => entry.clean), shape: entries.length ? [entries[0]!.shape] : [] };
     }
     if (value !== null && typeof value === 'object') {
-      const entries = Object.entries(value).filter(([name]) => !isCredentialKey(name) && safeText(name, 64) === name).slice(0, Math.max(0, remaining));
-      if (entries.length !== Object.keys(value).length) result.truncated = true;
-      const children = entries.map(([name, item]) => {
+      const prototype = Object.getPrototypeOf(value);
+      if (prototype !== Object.prototype && prototype !== null) return omitted();
+      const children = [];
+      for (const name in value) {
+        if (--fields < 0 || remaining <= 0) { result.truncated = true; break; }
+        const descriptor = Object.getOwnPropertyDescriptor(value, name);
+        if (!descriptor || !('value' in descriptor) || name.length > 64 || isCredentialKey(name)
+          || ['__proto__', 'constructor', 'prototype'].includes(name) || safeText(name, 64) !== name) {
+          result.truncated = true;
+          continue;
+        }
         const property = /^[A-Za-z_$][\w$]*$/.test(name) ? '.' + name : '[' + JSON.stringify(name) + ']';
-        return [name, read(item, path ? path + '.' + name : name, jsonPath + property, name, depth + 1)] as const;
-      });
+        const child = read(descriptor.value, path ? path + '.' + name : name, jsonPath + property, name, depth + 1);
+        if (!child.omitted) children.push([name, child] as const);
+      }
       return {
         clean: Object.fromEntries(children.map(([name, entry]) => [name, entry.clean])),
         shape: Object.fromEntries(children.map(([name, entry]) => [name, entry.shape])),
       };
     }
-    const raw = typeof value === 'string' ? value : String(value);
+    if (value !== null && typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') return omitted();
+    if (typeof value === 'number' && !Number.isFinite(value)) return omitted();
+    const raw = String(value);
+    if (raw.length > bytes) return omitted();
+    bytes -= encoder.encode(raw).byteLength;
+    if (bytes < 0) return omitted();
     const kind = value === null ? 'null' : typeof value;
     if (path && !result.paths.includes(path)) result.paths.push(path);
     const classification = classifyValue(raw, { surface: 'api', name: key });
@@ -140,7 +187,7 @@ function inspectBody(body: WireBody | null): BodyShape {
       result.truncated = true;
       return { clean: '[redacted]', shape: kind };
     }
-    if (path && raw.length > 0 && value !== null) {
+    if (path && raw.length > 0 && raw !== '[redacted]' && value !== null) {
       if (raw.length <= 128 && result.leaves.length < 16) result.leaves.push({ path: jsonPath, raw });
       else result.truncated = true;
     }
@@ -148,14 +195,28 @@ function inspectBody(body: WireBody | null): BodyShape {
     return { clean, shape: kind };
   };
 
-  const { clean, shape } = read(source, '', '$', '', 0);
+  const root = read(source, '', '$', '', 0);
+  if (root.omitted) { result.status = 'truncated'; return result; }
+  const { clean, shape } = root;
   result.shape = shape && typeof shape === 'object' && !Array.isArray(shape) ? shape : { '$': shape };
   const stored = typeof clean === 'string' ? clean : JSON.stringify(clean);
   if (encoder.encode(stored).byteLength <= bodyCap) result.text = stored;
   else result.truncated = true;
   result.status = result.truncated ? 'truncated'
-    : (/json/i.test(body.type) && source === null ? 'json_null' : observedEmpty ? 'empty' : 'captured');
+    : (json && source === null ? 'json_null' : observedEmpty ? 'empty' : 'captured');
   return result;
+}
+
+/** XHR возвращает null и при ошибке разбора JSON. Только ненулевой результат доступен как разобранное значение. */
+export function xhrJsonBody(value: unknown): WireBody | null {
+  if (value == null) return null;
+  const snapshot = inspectValue(value, true, false, {
+    paths: [], shape: {}, text: null, leaves: [], truncated: false, status: 'unavailable',
+  });
+  const text = typeof value === 'string' && snapshot.text !== null ? JSON.stringify(snapshot.text) : snapshot.text;
+  if (text === null) return { text: null, truncated: true, type: 'application/json' };
+  const body = textBody(text, 'application/json');
+  return { ...body, truncated: snapshot.truncated || body.truncated };
 }
 
 function drop(kind: string, ts: number, net?: string): LocalRecord {
@@ -168,7 +229,7 @@ export function networkRecords(packet: WireNetwork): LocalRecord[] {
   if (!url) return [drop('net.privacy', ts)];
   const id = uuidv7();
   const req = inspectBody(packet.request);
-  const res = inspectBody(packet.response);
+  const res = inspectBody(packet.status === null ? null : packet.response);
   const values: LocalValue[] = [];
   const addBody = (kind: 'req' | 'res', body: BodyShape): string | null => {
     if (body.text === null) return null;
@@ -190,10 +251,15 @@ export function networkRecords(packet: WireNetwork): LocalRecord[] {
     started_at: Math.round(packet.started), req_shape: req.paths, res_shape: res.shape,
     body_ref: reqRef || resRef ? { req: reqRef, res: resRef, cap_kb: bodyCap / 1024 } : null,
     initiator: null, effect: /^(GET|HEAD|OPTIONS)$/.test(packet.method) ? 'read' : 'mutating',
+    transport_effect: networkTransportEffect(packet.method),
     response_body_status: packet.response ? res.status
       : packet.responseOutcome === 'empty' ? (packet.status === null ? 'unavailable' : 'empty')
         : packet.responseOutcome ?? res.status,
   };
+  if (packet.captureState) data.capture_state = packet.captureState;
+  if (packet.headers && packet.status !== null) data.response_headers = packet.headers;
+  if (packet.headersAt !== undefined && packet.status !== null) data.headers_at = packet.headersAt;
+  if (packet.redirected !== undefined) data.redirected = packet.redirected;
   if (packet.requestUrlExact === true && isExactRequestUrl(packet.url, url)) data.request_url_exact = true;
   if (reqRef || resRef) data.body_values = {};
   if (sourceValues.length) data.source_values = sourceValues;
@@ -224,6 +290,12 @@ export function isWireNetwork(packet: unknown): packet is WireNetwork {
     && typeof data.duration === 'number' && Number.isFinite(data.duration) && data.duration >= 0 && data.duration <= 86_400_000
     && (data.responseOutcome === undefined || data.responseOutcome === 'empty' || data.responseOutcome === 'unavailable')
     && (data.requestUrlExact === undefined || typeof data.requestUrlExact === 'boolean')
+    && (data.captureState === undefined || isNetworkCaptureState(data.captureState))
+    && (data.headers === undefined || (data.status !== null && isResponseHeaders(data.headers)))
+    && (data.headersAt === undefined || (data.status !== null && Number.isSafeInteger(data.headersAt)
+      && data.headersAt >= data.started && data.headersAt <= Math.round(data.started + data.duration)))
+    && (data.redirected === undefined || typeof data.redirected === 'boolean')
+    && (data.status !== null || data.response === null)
     && wireBody(data.request) && wireBody(data.response)
     && Array.isArray(data.losses) && data.losses.length <= 8
     && data.losses.every((entry) => typeof entry === 'string' && /^net\.[a-z_.]{1,60}$/.test(entry));

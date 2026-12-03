@@ -246,6 +246,18 @@
         "initiator": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/initiator" }] },
         "response_body_status": { "enum": ["json_null", "empty", "captured", "truncated", "unavailable"] },
         "request_url_exact": { "type": "boolean" },
+        "transport_effect": { "enum": ["read", "mutating", "unknown"] },
+        "response_headers": {
+          "type": "object",
+          "properties": {
+            "content-type": { "type": "string", "maxLength": 96, "pattern": "^[a-z][a-z0-9!#$&^_.+-]*/[a-z0-9][a-z0-9!#$&^_.+-]*$" },
+            "content-length": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
+          },
+          "additionalProperties": false
+        },
+        "headers_at": { "type": "integer", "minimum": 0 },
+        "redirected": { "type": "boolean" },
+        "capture_state": { "enum": ["response", "opaque", "aborted", "failed", "inflight"] },
         "effect": { "enum": ["read", "mutating", "unknown"] }
       },
       "additionalProperties": { "$ref": "#/$defs/jsonValue" }

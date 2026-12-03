@@ -1,6 +1,9 @@
 import { deflateSync } from 'fflate';
 
 const maxBytes = 16_000_000;
+export class ZipSizeError extends RangeError {
+  constructor() { super('ZIP превышает локальный лимит экспорта.'); }
+}
 const encoder = new TextEncoder();
 const crcTable = Uint32Array.from({ length: 256 }, (_, initial) => {
   let value = initial;
@@ -27,7 +30,7 @@ export function zipFiles(files: Readonly<Record<string, string | Uint8Array>>, c
   });
   if (entries.length > 65535) throw new RangeError('В бандле слишком много файлов.');
   const length = entries.reduce((sum, entry) => sum + 76 + entry.name.length * 2 + entry.data.length, 22);
-  if (length > maxBytes) throw new RangeError('ZIP превышает локальный лимит экспорта.');
+  if (length > maxBytes) throw new ZipSizeError();
   const bytes = new Uint8Array(length);
   const view = new DataView(bytes.buffer);
   let position = 0;

@@ -13,6 +13,8 @@ type BodyStatus = ResponseBodyStatus | 'unknown';
 
 interface VerificationStep {
   id: string;
+  operation: string;
+  triggered_by?: string;
   effect: string;
   confirmations: readonly string[];
 }
@@ -73,23 +75,42 @@ function validTime(event: TraceEvent, started: number): boolean {
   return started >= 0 && started <= event.ts;
 }
 
+export function correlatedNetworkAction(event: TraceEvent, byId: ReadonlyMap<string, TraceEvent>, legacyLink = false): TraceEvent | undefined {
+  const initiator = jsonObject(event.data.initiator);
+  if (!initiator || typeof initiator.event !== 'string' || typeof initiator.window_ms !== 'number') return;
+  const action = byId.get(initiator.event);
+  if (!action || routeKey(action) !== routeKey(event)) return;
+  // В старом журнале ts мог обозначать окончание запроса. Для шагов сохраняем связь,
+  // уже записанную источником. Проверка постусловий по-прежнему требует пригодных таймингов.
+  if (legacyLink && event.data.started_at === undefined && action.ts <= event.ts) return action;
+  const started = startTime(event);
+  if (validTime(event, started) && started >= action.ts && started - action.ts <= Math.min(1200, initiator.window_ms)) return action;
+}
+
 function isWrite(method: string): boolean {
   return method !== 'UNKNOWN' && !readMethods.has(method);
 }
 
-function responseEvidence(event: TraceEvent, method: string): ResponseEvidence {
+function responseEvidence(event: TraceEvent, method: string, transportFacts: boolean): ResponseEvidence {
   const { status, response_body_status } = event.data;
-  return { event: event.id, method, status: typeof status === 'number' ? status : null,
+  const result: ResponseEvidence = { event: event.id, method, status: typeof status === 'number' ? status : null,
     body_status: isResponseBodyStatus(response_body_status) ? response_body_status : 'unknown' };
+  if (transportFacts) {
+    for (const field of ['capture_state', 'response_headers', 'headers_at', 'redirected']) {
+      if (event.data[field] !== undefined) result[field] = event.data[field]!;
+    }
+  }
+  return result;
 }
 
 function usableResponse(response: ResponseEvidence): boolean {
   return response.status !== null && response.status >= 200 && response.status < 300
+    && (response.capture_state === undefined || response.capture_state === 'response')
     && ['json_null', 'empty', 'captured'].includes(response.body_status);
 }
 
 function addRereads(events: readonly TraceEvent[], networkOutcomes: ReadonlyMap<string, Outcome>,
-  excluded: ReadonlyMap<string, NoiseReason>): void {
+  excluded: ReadonlyMap<string, NoiseReason>, transportFacts: boolean): void {
   // Один и тот же точный URL на том же маршруте. Повторное чтение происходит в самой записи.
   const targetKey = (event: TraceEvent): string => JSON.stringify([routeKey(event), event.data.url]);
   const targets = new Map<string, TraceEvent[]>();
@@ -122,7 +143,7 @@ function addRereads(events: readonly TraceEvent[], networkOutcomes: ReadonlyMap<
         priorEnd = Math.max(priorEnd, event.ts);
       } else if (mutation && method === 'GET' && request_url_exact === true && started > mutation.ts
         && started - mutation.ts <= rereadWindow) {
-        networkOutcomes.get(mutation.id)?.rereads.push({ ...responseEvidence(event, method),
+        networkOutcomes.get(mutation.id)?.rereads.push({ ...responseEvidence(event, method, transportFacts),
           response: mutation.id, correlation: 'same_request_url' });
       }
     }
@@ -131,7 +152,7 @@ function addRereads(events: readonly TraceEvent[], networkOutcomes: ReadonlyMap<
 
 export function verifyOutcomes(events: readonly TraceEvent[], steps: readonly VerificationStep[],
   aliases: ReadonlyMap<string, VerificationStep>, byId: ReadonlyMap<string, TraceEvent>,
-  excluded: ReadonlyMap<string, NoiseReason>): JsonObject {
+  excluded: ReadonlyMap<string, NoiseReason>, transportFacts: boolean): JsonObject {
   const outcomes = new Map<string, Outcome>();
   for (const step of steps) {
     if (step.effect === 'mutating') outcomes.set(step.id, { step: step.id, status: 'insufficient_data',
@@ -139,19 +160,31 @@ export function verifyOutcomes(events: readonly TraceEvent[], steps: readonly Ve
   }
   const outcomeOf = (actionId: string): Outcome | undefined => outcomes.get(aliases.get(actionId)?.id ?? actionId);
   const networkOutcomes = new Map<string, Outcome>();
+  const formReads = new Map<string, ResponseEvidence[]>();
+  const otherMethods = new Set<string>();
+  const triggeredForms = new Map<string, string>();
+  if (transportFacts) {
+    for (const step of steps) if (step.operation === 'submit' && step.triggered_by) triggeredForms.set(step.triggered_by, step.id);
+  }
   for (const event of events) {
     const { type, data } = event;
-    if (type === 'net' && !excluded.has(event.id) && typeof data.method === 'string' && isWrite(data.method)) {
-      const initiator = jsonObject(data.initiator);
-      if (!initiator || typeof initiator.event !== 'string' || typeof initiator.window_ms !== 'number') continue;
-      const action = byId.get(initiator.event);
-      const started = startTime(event);
-      if (!action || routeKey(action) !== routeKey(event) || !validTime(event, started)
-        || started < action.ts || started - action.ts > Math.min(1200, initiator.window_ms)) continue;
+    if (type === 'net' && !excluded.has(event.id) && typeof data.method === 'string' && (transportFacts || isWrite(data.method))) {
+      const action = correlatedNetworkAction(event, byId);
+      if (!action) continue;
+      const alsoSubmitted = triggeredForms.get(action.id);
+      if (alsoSubmitted) otherMethods.add(alsoSubmitted);
       const outcome = outcomeOf(action.id);
-      if (outcome) {
-        outcome.responses.push({ ...responseEvidence(event, data.method), action: action.id, correlation: 'timing' });
+      if (!outcome) continue;
+      const response = { ...responseEvidence(event, data.method, transportFacts), action: action.id, correlation: 'timing' };
+      if (isWrite(data.method)) {
+        outcome.responses.push(response);
         networkOutcomes.set(event.id, outcome);
+      } else if (transportFacts && action.type === 'submit') {
+        if (data.method === 'GET') {
+          const reads = formReads.get(outcome.step) ?? [];
+          reads.push(response);
+          formReads.set(outcome.step, reads);
+        } else otherMethods.add(outcome.step);
       }
     } else if (type === 'notification' && isNotificationData(data)) {
       const action = byId.get(data.step);
@@ -160,11 +193,25 @@ export function verifyOutcomes(events: readonly TraceEvent[], steps: readonly Ve
         visible: data.visible, text: data.text === '[redacted]' ? null : data.text,
         ...(data.text_truncated === true ? { text_truncated: true } : {}), response: null, correlation: 'timing' });
     } else if (type === 'state' && isStateData(data)) {
+      if (transportFacts) {
+        const action = byId.get(data.step);
+        if (!action || routeKey(action) !== routeKey(event) || event.ts < action.ts || event.ts - action.ts > notificationWindow) continue;
+      }
       outcomeOf(data.step)?.states.push({ event: event.id, truncated: data.truncated,
         changed: data.appeared.length + data.disappeared.length + data.changed.length > 0 });
     }
   }
-  addRereads(events, networkOutcomes, excluded);
+  addRereads(events, networkOutcomes, excluded, transportFacts);
+  if (transportFacts) {
+    for (const outcome of outcomes.values()) {
+      const reads = formReads.get(outcome.step);
+      if (!outcome.responses.length && reads?.length && !otherMethods.has(outcome.step)) {
+        outcome.scope = 'ui';
+        outcome.responses = reads;
+        for (const read of reads) networkOutcomes.set(read.event, outcome);
+      } else outcome.scope = outcome.responses.length ? 'http_write' : 'action';
+    }
+  }
   for (const event of events) {
     if (!event.dropped) continue;
     const { step, net } = event.data;
@@ -178,14 +225,31 @@ export function verifyOutcomes(events: readonly TraceEvent[], steps: readonly Ve
       const candidates = outcome.responses.filter((response) => response.action === notification.action
         && startTime(byId.get(response.event)!) <= at);
       const response = candidates.length === 1 ? candidates[0] : undefined;
-      if (response && response.status !== null && byId.get(response.event)!.ts <= at) notification.response = response.event;
+      const observedAt = response && typeof response.headers_at === 'number' ? response.headers_at : response ? byId.get(response.event)!.ts : Infinity;
+      if (response && response.status !== null && observedAt <= at) notification.response = response.event;
     }
     const supportingResponses = new Set([
       ...outcome.notifications.filter((item) => item.response !== null && item.visible === true && !item.text_truncated && item.text?.trim())
         .map((item) => item.response),
       ...outcome.rereads.filter(usableResponse).map((item) => item.response),
     ]);
-    if (!outcome.responses.length) outcome.gaps.push('no_mutation_response');
+    if (outcome.scope === 'ui') {
+      const read = outcome.responses.length === 1 ? outcome.responses[0] : undefined;
+      if (read) {
+        const received = typeof read.headers_at === 'number' ? read.headers_at : byId.get(read.event)!.ts;
+        for (const state of outcome.states) {
+          if (state.changed === true && !state.truncated && typeof state.event === 'string' && byId.get(state.event)!.ts >= received) {
+            state.response = read.event;
+            state.correlation = 'timing';
+            supportingResponses.add(read.event);
+          }
+        }
+      } else {
+        supportingResponses.clear();
+        outcome.gaps.push('ambiguous_read_responses');
+      }
+      if (!supportingResponses.size) outcome.gaps.push('no_ui_change_after_read');
+    } else if (!outcome.responses.length) outcome.gaps.push('no_mutation_response');
     if (outcome.responses.some((item) => item.status === null)) outcome.gaps.push('http_response_missing');
     if (outcome.responses.some((item) => item.status !== null && (item.status < 200 || item.status >= 300))) outcome.gaps.push('http_non_success');
     if (outcome.responses.some((item) => item.body_status === 'unknown')) outcome.gaps.push('body_unknown');

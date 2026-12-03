@@ -5,6 +5,9 @@ export const CAPTURE_CHANNEL = 'tracepack.capture';
 export const CONTROL_CHANNEL = 'tracepack.control';
 export const NET_CONTROL = '__tracepack_capture_control_v1';
 export const NET_RECORD = '__tracepack_capture_record_v1';
+export const BUDGET_SIGNAL_PREFIX = 'tracepack.capture.stop.';
+export const CAPTURE_BOOTSTRAP_KEY = 'tracepack.capture.bootstrap';
+export const MAX_BATCH_RECORDS = 256;
 
 export interface LocalValue {
   id: string;
@@ -33,6 +36,8 @@ export interface DomCaptureOptions {
 
 export interface CaptureConfig {
   session: string | null;
+  period?: string | null;
+  periodStartedAt?: number | null;
   recording: boolean;
   frameChain: string[];
   disabled: OptionalCapture[];
@@ -44,11 +49,28 @@ export interface BatchMessage {
   channel: typeof CAPTURE_CHANNEL;
   op: 'batch';
   session: string;
+  period?: string;
   token: string;
   url: string;
   records: LocalRecord[];
   stop?: DroppedSummary;
   disabled?: OptionalCapture[];
+}
+
+export interface SourceDeparture {
+  channel: typeof CAPTURE_CHANNEL;
+  op: 'depart';
+  session: string;
+  token: string;
+  pending: number;
+  ids: string[];
+}
+
+export interface BudgetSignal {
+  session: string;
+  period?: string;
+  cutoff: number;
+  detail: DroppedSummary;
 }
 
 export type ControlMessage = {

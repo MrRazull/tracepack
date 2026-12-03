@@ -1,11 +1,13 @@
-import type { BatchMessage, LocalRecord, LocalValue } from '../capture/protocol.js';
+import type { BatchMessage, BudgetSignal, LocalRecord, LocalValue, SourceDeparture } from '../capture/protocol.js';
+import { MAX_BATCH_RECORDS } from '../capture/protocol.js';
 import { safeUrl, sanitizeMetadata } from '../capture/privacy.js';
 import { CAPTURE_LIMITS } from '../core/budget.js';
-import type { AppendItem, PreparedValue } from '../core/index.js';
+import type { AppendItem, EventLog, PreparedValue } from '../core/index.js';
 import { isElementFingerprint, isEventDraft, isJsonValue, isStateData, isUuidV7, isValueRef, knownEventTypes } from '../schema/events.js';
 import type { EventDraft, EventOrigin, JsonObject, JsonValue, TraceEvent } from '../schema/events.js';
 import { core, draft, save } from './recording.js';
 import type { Recording } from './recording.js';
+import { periodsFor, withinPeriod } from './periods.js';
 import { observationRoute } from './routes.js';
 import type { Route } from './routes.js';
 
@@ -16,6 +18,21 @@ const disallowedKeys = new Set(['__proto__', 'constructor', 'prototype']);
 const effectText = /(?:\bsend\b|\bsave\b|\bsubmit\b|\bdelete\b|\bconfirm\b|\bpurchase\b|созда|отправ|оплати|сохрани|удали|подтверди|закажи)/iu;
 type LogEntry = EventDraft | TraceEvent;
 const encoder = new TextEncoder();
+const CONTEXT_EVENTS = 128;
+let recentContext: { session: string; entries: readonly TraceEvent[] } | undefined;
+
+async function nearbyEvents(log: EventLog, session: string): Promise<readonly TraceEvent[]> {
+  let entries: readonly TraceEvent[];
+  const cached = recentContext?.session === session ? recentContext.entries : undefined;
+  if (cached?.length) {
+    const tail = await log.readSession(session, { afterSeq: cached[0]!.seq, limit: CONTEXT_EVENTS + 1 });
+    // События неизменяемы. В памяти только хвост активной попытки, новые записи всегда читаются из журнала.
+    entries = tail.length <= CONTEXT_EVENTS ? [...tail].reverse().concat(cached).slice(0, CONTEXT_EVENTS)
+      : await log.recent(session, CONTEXT_EVENTS);
+  } else entries = await log.recent(session, CONTEXT_EVENTS);
+  recentContext = { session, entries };
+  return entries;
+}
 
 function object(value: unknown): value is JsonObject {
   return value !== null && typeof value === 'object' && !Array.isArray(value) && isJsonValue(value);
@@ -44,11 +61,28 @@ export function isBatch(value: unknown): value is BatchMessage {
   if (!value || typeof value !== 'object') return false;
   const candidate = value as Partial<BatchMessage>;
   return isUuidV7(candidate.session) && isUuidV7(candidate.token) && typeof candidate.url === 'string' && candidate.url.length <= 2048
-    && Array.isArray(candidate.records) && candidate.records.length > 0 && candidate.records.length <= 96
-    && (candidate.stop === undefined || (object(candidate.stop) && Number.isInteger(candidate.stop.count)
-      && candidate.stop.count >= 0 && ['budget.queue', 'budget.handler-p95'].includes(candidate.stop.kind)))
+    && (candidate.period === undefined || isUuidV7(candidate.period))
+    && Array.isArray(candidate.records) && candidate.records.length > 0 && candidate.records.length <= MAX_BATCH_RECORDS
+    && (candidate.stop === undefined || isBudgetDetail(candidate.stop))
     && (candidate.disabled === undefined || (Array.isArray(candidate.disabled) && candidate.disabled.length <= 3
       && candidate.disabled.every((entry) => ['screenshots', 'response-bodies', 'secondary-anchors'].includes(entry))));
+}
+
+function isBudgetDetail(value: unknown): boolean {
+  return object(value) && typeof value.count === 'number' && Number.isSafeInteger(value.count) && value.count >= 0
+    && (value.kind === 'budget.queue' || value.kind === 'budget.queue_bytes' || value.kind === 'budget.handler-p95');
+}
+
+export function isBudgetSignal(value: unknown): value is BudgetSignal {
+  return object(value) && isUuidV7(value.session) && (value.period === undefined || isUuidV7(value.period))
+    && typeof value.cutoff === 'number' && Number.isSafeInteger(value.cutoff) && value.cutoff >= 0
+    && isBudgetDetail(value.detail);
+}
+
+export function isDeparture(value: unknown): value is SourceDeparture {
+  return object(value) && isUuidV7(value.session) && isUuidV7(value.token)
+    && typeof value.pending === 'number' && Number.isSafeInteger(value.pending) && value.pending >= 0
+    && Array.isArray(value.ids) && value.ids.length <= Math.min(value.pending, 96) && value.ids.every(isUuidV7);
 }
 
 function setSlot(root: JsonObject, path: string[], value: JsonValue): boolean {
@@ -121,27 +155,37 @@ function addStateReferences(event: EventDraft, previous: readonly LogEntry[]): n
 
 export async function ingest(recording: Recording, route: Route, message: BatchMessage, live = true): Promise<void> {
   const { log, vault } = await core();
-  const [near, copies, cuts] = await Promise.all([log.recent(recording.session, 128),
-    log.recent(recording.session, 1, 'clipboard.copy'), log.recent(recording.session, 1, 'clipboard.cut')]);
+  const records = (message.records as unknown[]).map((value) => {
+    const id = value && typeof value === 'object' && 'id' in value && isUuidV7(value.id) ? value.id : undefined;
+    return { entry: isRecord(value) ? value : null, id };
+  });
+  const needsContext = records.some(({ entry }) => entry?.type === 'net' || entry?.type === 'state'
+    || entry?.values?.some(({ origin }) => origin.kind === 'clipboard'
+      || (entry.type === 'input' && (origin.kind === 'unknown' || origin.kind === 'autofill'))));
+  const needsClipboard = records.some(({ entry }) => entry?.values?.some(({ origin }) => origin.kind === 'clipboard' && !origin.from));
+  const [near, copies, cuts, periods, duplicates] = await Promise.all([needsContext ? nearbyEvents(log, recording.session) : [],
+    needsClipboard ? log.recent(recording.session, 1, 'clipboard.copy') : [],
+    needsClipboard ? log.recent(recording.session, 1, 'clipboard.cut') : [],
+    periodsFor(log, recording, message.period), log.getMany(records.flatMap(({ id }) => id ? [id] : []))]);
   const previous = [...near, ...copies, ...cuts] as LogEntry[];
-  const seen = new Set<string>();
+  const seen = new Set(duplicates.flatMap((entry) => entry ? [entry.id] : []));
   const items: AppendItem[] = [];
   let lastActivity = recording.lastActivity;
   const fallback = (id: string, ts: number, kind: string): void => {
     items.push({ event: draft(recording, route.placement, 'dropped', { count: 1, kind }, id, ts) });
   };
-  for (const input of message.records as unknown[]) {
-    const id = object(input) && isUuidV7(input.id) ? input.id : undefined;
+  for (const { id, entry: input } of records) {
     if (id !== undefined) {
-      if (seen.has(id) || (await log.get(id))) continue;
+      if (seen.has(id)) continue;
       seen.add(id);
     }
-    if (!isRecord(input)) {
+    if (!input) {
       if (id !== undefined) fallback(id, Date.now(), 'capture.invalid');
       else items.push({ event: draft(recording, route.placement, 'dropped', { count: 1, kind: 'capture.invalid' }) });
       continue;
     }
-    if (!route.allowed || (recording.cutoff !== null && input.ts > recording.cutoff + 2000)) {
+    const diagnostic = input.type === 'dropped' && !input.values?.length && periods.length > 0;
+    if (!route.allowed || (!diagnostic && !withinPeriod(input.ts, periods))) {
       fallback(input.id, input.ts, route.allowed ? 'capture.after_cutoff' : 'privacy.domain');
       continue;
     }
@@ -187,6 +231,13 @@ export async function ingest(recording: Recording, route: Route, message: BatchM
     previous.unshift(entry);
   }
   const disabled = [...new Set([...recording.disabled, ...(message.disabled ?? [])])];
-  if (live) await save({ ...recording, lastActivity, disabled, stopDetail: recording.stopDetail ?? message.stop ?? null }, items);
-  else await log.append(items);
+  if (live) {
+    const currentPeriod = message.period === undefined || message.period === recording.period;
+    const detail = recording.mode === 'recording' && currentPeriod ? message.stop : undefined;
+    await save({ ...recording, lastActivity, disabled, stopDetail: recording.stopDetail ?? detail ?? null }, items);
+  } else if (items.length) {
+    items.push({ event: draft(recording, recording.base, 'session.recovered',
+      { events: items.length, incomplete: recording.deliveryIncomplete ?? false }) });
+    await log.append(items);
+  }
 }

@@ -3,6 +3,9 @@ import type { DomCaptureOptions } from '../protocol.js';
 import { safeUrl } from '../privacy.js';
 import { createDropBag, isContentEditableElement, safeMetadataText, utf8ByteLength, type DropBag } from './shared.js';
 
+const FINGERPRINT_ATTRIBUTES = ['id', 'name', 'type', 'role', 'aria-label', 'placeholder', 'title', 'data-testid',
+  'data-state', 'aria-expanded', 'aria-pressed', 'aria-selected', 'aria-checked', 'disabled', 'required'];
+
 function utf8Bytes(value: string): number[] {
   const bytes: number[] = [];
   for (const char of value) {
@@ -101,9 +104,9 @@ function textContentBounded(element: Element, dropped: DropBag): string | null {
     const tag = node.tagName.toLowerCase();
     if (['input', 'textarea', 'select', 'option', 'script', 'style', 'noscript'].includes(tag)
       || isContentEditableElement(node)) return;
-    for (const child of Array.from(node.childNodes).slice(0, 12)) visit(child, depth + 1);
+    for (let index = 0; index < Math.min(node.childNodes.length, 12); index += 1) visit(node.childNodes[index]!, depth + 1);
   };
-  for (const child of Array.from(element.childNodes).slice(0, 12)) visit(child, 0);
+  for (let index = 0; index < Math.min(element.childNodes.length, 12); index += 1) visit(element.childNodes[index]!, 0);
   return safeMetadataText(parts.join(' '), 120, dropped);
 }
 
@@ -121,14 +124,15 @@ function implicitRole(element: Element): string | null {
     const type = (element as HTMLInputElement).type.toLowerCase();
     if (type === 'checkbox') return 'checkbox';
     if (type === 'radio') return 'radio';
+    if (type === 'range') return 'slider';
     if (['button', 'submit', 'reset', 'image'].includes(type)) return 'button';
     if (type === 'search') return 'searchbox';
-    if (!['hidden', 'file', 'color', 'range'].includes(type)) return 'textbox';
+    if (!['hidden', 'file', 'color'].includes(type)) return 'textbox';
   }
   return null;
 }
 
-function accessibleName(element: Element, dropped: DropBag): string | null {
+function accessibleName(element: Element, text: string | null, dropped: DropBag): string | null {
   const aria = element.getAttribute('aria-label');
   if (aria) return safeMetadataText(aria, 120, dropped);
   const control = element as Element & { labels?: NodeListOf<HTMLLabelElement> | null };
@@ -138,7 +142,7 @@ function accessibleName(element: Element, dropped: DropBag): string | null {
   }
   const title = element.getAttribute('title');
   if (title) return safeMetadataText(title, 120, dropped);
-  return textContentBounded(element, dropped);
+  return text;
 }
 
 function pathOf(element: Element): string {
@@ -204,7 +208,7 @@ function candidate(
   raw: string,
   dropped: DropBag,
 ): LocatorCandidate | null {
-  const value = safeMetadataText(raw, 96, dropped);
+  const value = safeMetadataText(raw, 96, dropped, attribute === 'id' || attribute === 'data-testid' ? { name: 'id' } : undefined);
   if (!value || value !== raw.trim() || value.length > 96) return null;
   const selector = `[${attribute}=${cssString(value)}]`;
   const root = element.getRootNode();
@@ -245,7 +249,7 @@ function collectAnchors(element: Element, secondary: boolean, dropped: DropBag):
   const anchors: ElementAnchor[] = [];
   for (const [kind, raw] of fields) {
     if (!raw || anchors.length >= 6) continue;
-    const value = safeMetadataText(raw, 96, dropped);
+    const value = safeMetadataText(raw, 96, dropped, kind === 'id' || kind === 'testid' ? { name: 'id' } : undefined);
     if (!value || value !== raw.trim()) continue;
     anchors.push({ kind, sig: sha1Fingerprint(`${kind}:${value}`) });
   }
@@ -254,13 +258,12 @@ function collectAnchors(element: Element, secondary: boolean, dropped: DropBag):
 
 function collectAttributes(element: Element, dropped: DropBag): Record<string, string> {
   const attrs: Record<string, string> = {};
-  const keys = ['id', 'name', 'type', 'role', 'aria-label', 'placeholder', 'title', 'data-testid', 'data-state', 'aria-expanded', 'aria-pressed', 'aria-selected', 'aria-checked', 'disabled', 'required'];
-  for (const key of keys) {
+  for (const key of FINGERPRINT_ATTRIBUTES) {
     const raw = key === 'disabled' || key === 'required'
       ? (element.hasAttribute(key) ? 'true' : null)
       : element.getAttribute(key);
     if (!raw) continue;
-    const value = safeMetadataText(raw, 96, dropped);
+    const value = safeMetadataText(raw, 96, dropped, key === 'id' || key === 'data-testid' ? { name: 'id' } : undefined);
     if (value) attrs[key] = value;
   }
   const href = element.getAttribute('href');
@@ -279,8 +282,8 @@ export function createElementFingerprint(
 ): ElementFingerprint {
   const tag = safeMetadataText(element.tagName.toLowerCase(), 48, dropped) ?? 'element';
   const role = implicitRole(element);
-  const name = accessibleName(element, dropped);
   const text = textContentBounded(element, dropped);
+  const name = accessibleName(element, text, dropped);
   const attrs = collectAttributes(element, dropped);
   const path = pathOf(element);
   const shadow = shadowHosts(element, dropped);
@@ -292,7 +295,7 @@ export function createElementFingerprint(
   }
   const rect = readRect(element, dropped);
   const previous = element.previousElementSibling ? textContentBounded(element.previousElementSibling, dropped) : null;
-  const label = element.getAttribute('aria-label') ? safeMetadataText(element.getAttribute('aria-label'), 120, dropped) : name;
+  const label = name;
   let secondary = false;
   try {
     secondary = options.secondaryAnchors();
@@ -332,19 +335,27 @@ function readRect(element: Element, dropped: DropBag): ElementFingerprint['rect'
 
 export function fingerprintReader(doc: Document, options: DomCaptureOptions): {
   read(element: Element, dropped: DropBag): ElementFingerprint;
+  revision(): number;
   close(): void;
 } {
-  type Entry = { frameKey: string; secondary: boolean; root: Node; value: ElementFingerprint };
+  type Entry = { frameKey: string; secondary: boolean; base: string; designMode: string; value: ElementFingerprint };
   let cache = new WeakMap<Element, Entry>();
-  const reset = (): void => { cache = new WeakMap(); };
+  let generation = 0;
+  const reset = (): void => { cache = new WeakMap(); generation += 1; };
   const observer = new MutationObserver(reset);
-  const changes = { subtree: true, childList: true, attributes: true, characterData: true };
-  observer.observe(doc, changes);
+  // Поля отпечатка и состояния, включая связь label[for]. Геометрия читается при каждом действии.
+  observer.observe(doc, { subtree: true, childList: true, characterData: true, attributes: true,
+    attributeFilter: [...FINGERPRINT_ATTRIBUTES, 'contenteditable', 'for', 'href', 'multiple', 'aria-live', 'aria-busy', 'class', 'hidden', 'open'] });
+  const revision = (): number => {
+    if (observer.takeRecords().length) reset();
+    return generation;
+  };
   return {
+    revision,
     read(element, dropped) {
-      if (observer.takeRecords().length) reset();
+      revision();
       const root = element.getRootNode();
-      // Для shadow DOM считаем весь отпечаток заново. Геометрия и matches всегда читаются при действии.
+      // Мутации внутри shadow DOM не приходят в наблюдатель документа.
       if (root !== doc) return createElementFingerprint(element, options, dropped);
       let frameKey: string;
       let secondary: boolean;
@@ -353,9 +364,8 @@ export function fingerprintReader(doc: Document, options: DomCaptureOptions): {
         secondary = options.secondaryAnchors();
       } catch { return createElementFingerprint(element, options, dropped); }
       const saved = cache.get(element);
-      if (saved?.root === root && saved.frameKey === frameKey && saved.secondary === secondary) {
-        const candidates = saved.value.candidates.map((candidate) => ({ ...candidate, matches: doc.querySelectorAll(candidate.sel).length }));
-        return { ...saved.value, rect: readRect(element, dropped), candidates };
+      if (saved && saved.frameKey === frameKey && saved.secondary === secondary && saved.base === doc.baseURI && saved.designMode === doc.designMode) {
+        return { ...saved.value, rect: readRect(element, dropped) };
       }
       let marked = false;
       const measured: DropBag = {
@@ -364,7 +374,7 @@ export function fingerprintReader(doc: Document, options: DomCaptureOptions): {
       };
       const value = createElementFingerprint(element, options, measured);
       // У усечённых отпечатков каждое действие должно отдельно сохранить маркер.
-      if (!marked) cache.set(element, { frameKey, secondary, root, value });
+      if (!marked) cache.set(element, { frameKey, secondary, base: doc.baseURI, designMode: doc.designMode, value });
       return value;
     },
     close: () => { observer.disconnect(); reset(); },

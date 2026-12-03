@@ -39,6 +39,9 @@ li span { overflow-wrap: anywhere }
 #message:empty { display: none }
 #message { color: var(--muted); overflow-wrap: anywhere }
 #message[data-error="true"] { color: #a22420 }
+#runtime { color: var(--muted); font-size: 12px }
+#runtime[data-mismatch="true"], #stop-detail, #revision-note { color: var(--ink); font-weight: 600 }
+#revision-note:not(:empty) { margin-top: 6px }
 @media (prefers-color-scheme: dark) {
   :root { --paper: #16211d; --card: #1d2b24; --ink: #edf7f0; --muted: #bacbc1; --line: #41574b; --accent: #82e4b7; --on-accent: #173429 }
   #message[data-error="true"] { color: #ffaeaa }

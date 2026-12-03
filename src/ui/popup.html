@@ -7,6 +7,7 @@
 <body>
   <header><h1>Tracepack</h1><span id="status" role="status">Подключение…</span></header>
   <main>
+    <p id="stop-detail" role="status" hidden></p>
     <form id="start-form">
       <label for="goal">Цель сессии</label>
       <input id="goal" maxlength="180" autocomplete="off">
@@ -27,8 +28,15 @@
       <h2>Экспорт</h2>
       <label for="session">Попытка</label>
       <select id="session"></select>
+      <label for="revision">Версия записи</label>
+      <select id="revision"></select>
       <label for="compare">Сравнить с попыткой</label>
       <select id="compare"></select>
+      <div id="compare-version" hidden>
+        <label for="compare-revision">Версия для сравнения</label>
+        <select id="compare-revision"></select>
+      </div>
+      <p id="revision-note" role="status"></p>
       <div class="buttons"><button class="primary" id="export">Скачать ZIP</button></div>
       <details id="private">
         <summary>Сырые значения</summary>
@@ -39,6 +47,7 @@
     </section>
     <label class="check"><input type="checkbox" id="encrypt">Шифровать новые записи vault</label>
     <p id="message" role="status" aria-live="polite"></p>
+    <p id="runtime"></p>
   </main>
   <script type="module" src="popup.js"></script>
 </body>

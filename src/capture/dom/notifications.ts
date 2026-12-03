@@ -1,7 +1,7 @@
 import { uuidv7 } from '../../core/ids.js';
-import { classifyValue } from '../../core/privacy.js';
+import { REDACTED } from '../../core/privacy.js';
 import type { JsonObject } from '../../schema/events.js';
-import { safeText, safeUrl } from '../privacy.js';
+import { redactMetadataText } from '../privacy.js';
 import type { DomCaptureOptions } from '../protocol.js';
 import { emitRecord, isEditableElement } from './shared.js';
 
@@ -193,28 +193,20 @@ function readText(element: Element): TextRead {
 function cleanedText(source: string, sourceTruncated: boolean): CleanedText {
   // Секреты заголовков проверяются до схлопывания переводов строк.
   if (sourceTruncated) return { value: null, privacyRedacted: false, truncated: true };
-  if (classifyValue(source).class !== 'plain') return { value: null, privacyRedacted: true, truncated: false };
-  const normalized = source.replace(/\s+/gu, ' ').trim();
+  const protectedText = redactMetadataText(source);
+  const normalized = protectedText.replace(/\s+/gu, ' ').trim();
   if (!normalized) return { value: null, privacyRedacted: false, truncated: false };
-  let privacyRedacted = false;
-  const sanitizedUrls = normalized.replace(/\bhttps?:\/\/[^\s<>"']+/giu, (match) => {
-    const trailing = match.match(/[),.;!?]+$/u)?.[0] ?? '';
-    const candidate = trailing ? match.slice(0, -trailing.length) : match;
-    const sanitized = safeUrl(candidate);
-    if (sanitized !== candidate) privacyRedacted = true;
-    return (sanitized || '[redacted]') + trailing;
-  });
-  const cleaned = safeText(sanitizedUrls, MAX_SOURCE_TEXT);
-  if (cleaned === '[redacted]') return { value: null, privacyRedacted: true, truncated: false };
+  const privacyRedacted = protectedText !== source;
+  if (normalized === REDACTED) return { value: null, privacyRedacted: true, truncated: false };
   let result = '';
-  for (const character of cleaned) {
+  for (const character of normalized) {
     if (result.length + character.length > MAX_TEXT_LENGTH) break;
     result += character;
   }
   return {
     value: result || null,
     privacyRedacted,
-    truncated: sanitizedUrls.length > MAX_TEXT_LENGTH,
+    truncated: normalized.length > MAX_TEXT_LENGTH,
   };
 }
 
@@ -226,8 +218,7 @@ export function startNotificationCapture(document: Document, options: DomCapture
   let currentStep: ActionStep | null = null;
   const observers = new Map<Node, MutationObserver>();
   const regionSnapshots = new Map<Element, RegionSnapshot>();
-  const knownHosts: Element[] = [];
-  const hostSet = new WeakSet<Element>();
+  const waitingHosts = new Set<Element>();
   const pendingSubtrees: Node[] = [];
   const pendingSubtreeSet = new Set<Node>();
   const pendingDrops = new Map<string, DropCount>();
@@ -266,7 +257,7 @@ export function startNotificationCapture(document: Document, options: DomCapture
       kind,
       change,
       visible,
-      text: cleaned.value,
+      text: visible === false && cleaned.privacyRedacted ? null : cleaned.value,
     };
     if (cleaned.truncated) data.text_truncated = true;
     emitRecord(options, 'notification', data);
@@ -323,14 +314,13 @@ export function startNotificationCapture(document: Document, options: DomCapture
   };
 
   const addHost = (element: Element): void => {
-    if (hostSet.has(element)) return;
-    hostSet.add(element);
-    if (knownHosts.length >= MAX_TRACKED_NODES) {
+    if (waitingHosts.has(element)) return;
+    if (waitingHosts.size >= MAX_TRACKED_NODES) {
       if (!hostLimitReported) emitDropped('notification.roots');
       hostLimitReported = true;
       return;
     }
-    knownHosts.push(element);
+    waitingHosts.add(element);
   };
 
   const observeRoot = (root: Node): void => {
@@ -382,7 +372,7 @@ export function startNotificationCapture(document: Document, options: DomCapture
           else introduced.add(item.node);
         }
         const shadow = item.node.shadowRoot;
-        if (discoverRoots && (item.node.tagName.includes('-') || shadow)) addHost(item.node);
+        if (discoverRoots && !shadow && item.node.tagName.includes('-')) addHost(item.node);
         if (shadow) {
           if (discoverRoots && !observers.has(shadow)) observeRoot(shadow);
           scanTree(shadow, budget, baseline, introduced, discoverRoots);
@@ -482,6 +472,8 @@ export function startNotificationCapture(document: Document, options: DomCapture
       }
       if (record.type === 'childList') {
         for (const node of record.addedNodes) {
+          // Изменённый текст уже учтён через ancestor. Новые регионы и shadow-корни содержат только элементы.
+          if (node.nodeType !== Node.ELEMENT_NODE) continue;
           if (budget.left <= 0) {
             emitDropped('notification.nodes', 1, relevantStep(now)?.id);
             break;
@@ -490,7 +482,7 @@ export function startNotificationCapture(document: Document, options: DomCapture
           else queuePendingSubtree(node);
         }
         for (const node of record.removedNodes) {
-          if (!step) continue;
+          if (!step || node.nodeType !== Node.ELEMENT_NODE) continue;
           if (budget.left <= 0) {
             emitDropped('notification.nodes', 1, step.id);
             break;
@@ -513,7 +505,8 @@ export function startNotificationCapture(document: Document, options: DomCapture
   }
 
   function cleanupDetachedRoots(): void {
-    for (const [root, observer] of [...observers.entries()]) {
+    if (observers.size <= 1) return;
+    for (const [root, observer] of observers) {
       if (!(root instanceof ShadowRoot) || root.host.isConnected) continue;
       const records = observer.takeRecords();
       if (records.length > 0) processRecords(records);
@@ -531,8 +524,8 @@ export function startNotificationCapture(document: Document, options: DomCapture
       didWork = true;
       processRecords(records);
     }
-    cleanupDetachedRoots();
     if (didWork) {
+      cleanupDetachedRoots();
       flushDropped();
       if (reportTiming) {
         try {
@@ -547,14 +540,15 @@ export function startNotificationCapture(document: Document, options: DomCapture
 
   const discoverLateRoots = (): void => {
     const budget: ScanBudget = { left: MAX_TRACKED_NODES };
-    for (const host of knownHosts) {
+    for (const host of waitingHosts) {
       if (budget.left <= 0) {
         emitDropped('notification.nodes');
         break;
       }
       budget.left -= 1;
-      if (!host.isConnected) continue;
+      if (!host.isConnected) { waitingHosts.delete(host); continue; }
       const shadow = host.shadowRoot;
+      if (shadow) waitingHosts.delete(host);
       if (shadow && !observers.has(shadow)) {
         const introduced = new Set<Element>();
         observeRoot(shadow);
@@ -603,7 +597,7 @@ export function startNotificationCapture(document: Document, options: DomCapture
       for (const observer of observers.values()) observer.disconnect();
       observers.clear();
       regionSnapshots.clear();
-      knownHosts.length = 0;
+      waitingHosts.clear();
       pendingSubtrees.length = 0;
       pendingSubtreeSet.clear();
       flushDropped();

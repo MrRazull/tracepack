@@ -1,24 +1,27 @@
-import { CAPTURE_CHANNEL, CONTROL_CHANNEL } from '../capture/protocol.js';
-import type { BatchMessage, CaptureConfig, ControlMessage, LocalRecord } from '../capture/protocol.js';
+import { BUDGET_SIGNAL_PREFIX, CAPTURE_CHANNEL, CONTROL_CHANNEL } from '../capture/protocol.js';
+import type { BatchMessage, BudgetSignal, CaptureConfig, ControlMessage, LocalRecord, SourceDeparture } from '../capture/protocol.js';
 import { allowsCapture, safeText, safeUrl } from '../capture/privacy.js';
 import { uuidv7 } from '../core/ids.js';
-import { isUuidV7 } from '../schema/events.js';
-import type { DroppedSummary, JsonObject } from '../schema/events.js';
+import { isUuidV7, networkTransportEffect } from '../schema/events.js';
+import type { DroppedSummary, JsonObject, TraceEvent } from '../schema/events.js';
+import { RULES_VERSION } from '../derive/bundle.js';
+import packageInfo from '../../package.json' with { type: 'json' };
 import { DebuggerCapture } from './debugger.js';
-import { discloseOptions, downloadBundle, readEntries, screenshot } from './files.js';
-import { ingest, isBatch } from './ingest.js';
+import { discloseOptions, downloadBundle, exportRevisions, exportSnapshots, readEntries, screenshot } from './files.js';
+import { ingest, isBatch, isBudgetSignal, isDeparture } from './ingest.js';
+import { activePeriod } from './periods.js';
 import { badge, core, current, draft, save, serial } from './recording.js';
 import type { Placement, Recording } from './recording.js';
 import { forgetTab, lastRoute, route } from './routes.js';
 import type { Route } from './routes.js';
 import { TabSelection } from './selection.js';
+import { beginSources, confirmedDeparture, rememberDeparture, rememberSource, settleSources, sourceRegistry } from './sources.js';
+import type { CaptureDocument } from './sources.js';
 
 const IDLE_ALARM = 'tracepack.idle';
 const IDLE_MS = 90_000;
 const SOURCE_WAIT_MS = 10_000;
 const DEBUGGER_WAIT_MS = 1_500;
-interface CaptureDocument { tabId: number; frameId: number; documentId: string; }
-const sources = new Map<string, CaptureDocument>();
 const selection = new TabSelection();
 let stopOperation: Promise<null> | null = null;
 let debuggerSource: DebuggerCapture | null = null;
@@ -47,24 +50,32 @@ async function tabRoute(tab: chrome.tabs.Tab): Promise<Route> {
 async function activeTab(id?: unknown): Promise<chrome.tabs.Tab> {
   if (typeof id === 'number' && id > 0) return chrome.tabs.get(id);
   const [focused] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  if (focused?.id && !focused.url?.startsWith(chrome.runtime.getURL(''))) return focused;
-  const tabs = await chrome.tabs.query({});
-  const candidate = tabs.filter((tab) => tab.id && allowsCapture(tab.url ?? ''))
-    .sort((a, b) => (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0))[0] ?? focused ?? tabs[0];
+  if (focused?.id && focused.id > 0 && focused.windowId > 0 && /^https?:/.test(focused.url ?? '')) return focused;
+  const tabs = (await chrome.tabs.query({})).filter((tab) => tab.id && tab.id > 0 && tab.windowId > 0);
+  const candidate = tabs.filter((tab) => allowsCapture(tab.url ?? ''))
+    .sort((a, b) => (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0))[0] ?? tabs[0];
   if (candidate?.id) return candidate;
   throw new Error('Откройте вкладку для начала записи.');
 }
 
-async function scope(sender: chrome.runtime.MessageSender): Promise<CaptureConfig> {
+async function scope(sender: chrome.runtime.MessageSender, token: unknown): Promise<CaptureConfig> {
   const recording = await current();
   const tab = senderTab(sender);
   const context = recording ? await senderRoute(sender) : null;
-  if (recording && tab && sender.documentId && context?.allowed) {
-    sources.set(sender.documentId, { tabId: tab.id, frameId: sender.frameId ?? 0, documentId: sender.documentId });
-    if (sources.size > 4096) sources.delete(sources.keys().next().value!);
+  const period = recording ? await activePeriod((await core()).log, recording) : null;
+  const documentId = sender.documentId;
+  if (recording?.mode === 'recording' && period && tab && documentId && context?.allowed) {
+    // Быстрая вкладка получает интервал, даже если на очереди воркера остались записи навигации.
+    void serial(async () => {
+      if ((await current())?.session !== recording.session) return;
+      await rememberSource(recording.session, { tabId: tab.id, frameId: sender.frameId ?? 0,
+        documentId, placement: context.placement, period: period.id,
+        ...(isUuidV7(token) ? { token } : {}) });
+    }).catch(report);
   }
-  return { session: recording?.session ?? null, recording: recording?.mode === 'recording' && context?.allowed === true,
-    frameChain: context?.chain ?? [], disabled: recording?.disabled ?? [], debuggerTab: recording?.debuggerTab ?? null, tab: tab?.id ?? 0 };
+  return { session: recording?.session ?? null, period: period?.id ?? null, periodStartedAt: period?.from ?? null,
+    recording: recording?.mode === 'recording' && context?.allowed === true, frameChain: context?.chain ?? [],
+    disabled: recording?.disabled ?? [], debuggerTab: recording?.debuggerTab ?? null, tab: tab?.id ?? 0 };
 }
 
 async function beforeDeadline<T>(task: Promise<T>, deadline: number): Promise<T | undefined> {
@@ -82,47 +93,85 @@ async function refresh(inject = false): Promise<number> {
   let unconfirmed = candidates.length;
   const updates = candidates.map(async (tab) => {
     const tabId = tab.id!;
-    if (inject) {
-      const target = { tabId, allFrames: true };
-      await chrome.scripting.executeScript({ target, files: ['net-main.js'], world: 'MAIN', injectImmediately: true });
-      const installed = await chrome.scripting.executeScript({ target, files: ['content.js'], world: 'ISOLATED', injectImmediately: true });
-      await Promise.all(installed.map(({ frameId }) => chrome.tabs.sendMessage(tabId, { channel: CAPTURE_CHANNEL, op: 'refresh' }, { frameId })));
-    } else {
-      await chrome.tabs.sendMessage(tabId, { channel: CAPTURE_CHANNEL, op: 'refresh' });
+    const request = { channel: CAPTURE_CHANNEL, op: 'refresh' };
+    const frames = await chrome.webNavigation.getAllFrames({ tabId }).catch(() => undefined);
+    if (!frames?.length) return;
+    const frameIds = frames.filter((frame) => allowsCapture(frame.url) || /^about:(?:blank|srcdoc)$/.test(frame.url))
+      .map(({ frameId }) => frameId);
+    async function ping(frameId: number, until: number): Promise<number | null> {
+      const task = chrome.tabs.sendMessage(tabId, request, { frameId }) as Promise<{ ok?: boolean } | undefined>;
+      const reply = await beforeDeadline(task, until).catch(() => undefined);
+      return reply?.ok === true ? null : frameId;
     }
-    unconfirmed -= 1;
+    const until = inject ? Math.min(deadline, performance.now() + 1500) : deadline;
+    const missing = (await Promise.all(frameIds.map((id) => ping(id, until)))).filter((id) => id !== null);
+    if (inject && missing.length) {
+      // Статические скрипты уже загружены на большинстве страниц. Инъекция нужна для ранее открытых фреймов.
+      const target = { tabId, frameIds: missing };
+      await chrome.scripting.executeScript({ target, files: ['net-main.js'], world: 'MAIN', injectImmediately: true });
+      await chrome.scripting.executeScript({ target, files: ['content.js'], world: 'ISOLATED', injectImmediately: true });
+      if ((await Promise.all(missing.map((id) => ping(id, deadline)))).some((id) => id !== null)) return;
+    } else if (missing.length) {
+      return;
+    }
+    if (frameIds.length) unconfirmed -= 1;
   });
   await beforeDeadline(Promise.allSettled(updates), deadline);
   return unconfirmed;
 }
 
-async function flushDocument(source: CaptureDocument): Promise<boolean> {
+async function flushDocument(source: CaptureDocument, session: string, period: string): Promise<'confirmed' | 'missing' | 'unconfirmed'> {
   try {
     const target = source.documentId ? { documentId: source.documentId } : { frameId: source.frameId };
-    const reply = await chrome.tabs.sendMessage(source.tabId, { channel: CAPTURE_CHANNEL, op: 'flush' }, target) as { ok?: boolean } | undefined;
-    return reply?.ok === true;
-  } catch {
-    const frame = await chrome.webNavigation.getFrame({ tabId: source.tabId, frameId: source.frameId }).catch(() => undefined);
-    return frame === null || Boolean(frame && source.documentId && frame.documentId !== source.documentId);
-  }
+    const reply = await chrome.tabs.sendMessage(source.tabId, { channel: CAPTURE_CHANNEL, op: 'flush', session, period }, target) as
+      { ok?: boolean } | undefined;
+    if (reply?.ok === true) return 'confirmed';
+  } catch { /* Проверяем, существует ли документ после прекращения связи. */ }
+  const frame = await chrome.webNavigation.getFrame({ tabId: source.tabId, frameId: source.frameId }).catch(() => undefined);
+  if (frame === null || (frame && source.documentId && frame.documentId !== source.documentId)) return 'missing';
+  if (!frame && !await chrome.tabs.get(source.tabId).catch(() => null)) return 'missing';
+  return 'unconfirmed';
 }
 
-async function flushSources(): Promise<number> {
+interface FlushResult {
+  unconfirmed: number;
+  missing: CaptureDocument[];
+  settled: ReadonlySet<string>;
+  period: string;
+  registryIncomplete: boolean;
+}
+
+async function flushSources(recording: Recording): Promise<FlushResult> {
   const deadline = performance.now() + SOURCE_WAIT_MS;
+  const session = recording.session;
+  const { log } = await core();
+  const period = (await activePeriod(log, recording)).id;
+  const registry = await sourceRegistry(session);
   const pending = new Set<string>(['tabs']);
+  const missing = new Map<string, CaptureDocument>();
+  const settled = new Set<string>();
   const sent = new Map<string, Promise<void>>();
   const flush = (source: CaptureDocument): Promise<void> => {
     const key = source.documentId || `${source.tabId}:${source.frameId}`;
     const existing = sent.get(key);
     if (existing) return existing;
     pending.add(key);
-    const task = flushDocument(source).then((confirmed) => { if (confirmed) pending.delete(key); });
+    const task = (async () => {
+      const outcome = await confirmedDeparture(log, session, source) ? 'confirmed' : await flushDocument(source, session, period);
+      if (outcome === 'confirmed' || await confirmedDeparture(log, session, source)) {
+        pending.delete(key);
+        if (source.documentId) settled.add(source.documentId);
+      } else if (outcome === 'missing' && registry.documents.has(key)) {
+        pending.delete(key);
+        missing.set(key, source);
+      }
+    })().catch(report);
     sent.set(key, task);
     return task;
   };
 
   // Известные документы отвечают сразу, пока воркер восстанавливает список остальных фреймов.
-  const known = [...sources.values()].map(flush);
+  const known = [...registry.documents.values()].map(flush);
   const discovery = (async () => {
     const tabs = await chrome.tabs.query({}).catch(() => undefined);
     if (!tabs) return;
@@ -139,11 +188,32 @@ async function flushSources(): Promise<number> {
     }));
   })();
   await beforeDeadline(Promise.all([discovery, ...known]), deadline);
-  return pending.size;
+  return { unconfirmed: pending.size, missing: [...missing.values()], settled: new Set(settled), period,
+    registryIncomplete: registry.incomplete };
 }
 
 async function scheduleIdle(state: Recording): Promise<void> {
   await chrome.alarms.create(IDLE_ALARM, { when: Math.max(Date.now() + 250, state.lastActivity + IDLE_MS) });
+}
+
+function flushWarnings(state: Recording, result: FlushResult): ReturnType<typeof draft>[] {
+  const warnings = result.missing.map((source) => draft(state, source.placement ?? state.base, 'dropped',
+    { count: 1, kind: 'delivery.document.unconfirmed', tab: source.tabId, frame_id: source.frameId }));
+  if (result.unconfirmed) warnings.push(draft(state, state.base, 'dropped',
+    { count: result.unconfirmed, kind: 'delivery.flush.unconfirmed' }));
+  if (result.registryIncomplete) warnings.push(draft(state, state.base, 'dropped',
+    { count: 1, kind: 'delivery.source_registry_unavailable' }));
+  return warnings;
+}
+
+async function reportUnavailable(session: string, count: number): Promise<void> {
+  if (!count) return;
+  await serial(async () => {
+    const state = await current();
+    if (state?.session !== session) return;
+    await save({ ...state, deliveryIncomplete: true }, [{ event: draft(state, state.base, 'dropped',
+      { count, kind: 'capture.source.unavailable' }) }]);
+  });
 }
 
 async function start(message: ControlMessage): Promise<Recording> {
@@ -160,22 +230,35 @@ async function start(message: ControlMessage): Promise<Recording> {
       take = Math.max(...prior.map((entry) => entry.take)) + 1;
     }
     const now = Date.now();
+    const session = uuidv7();
     const state: Recording = {
-      session: uuidv7(), process, take, goal: typeof message.goal === 'string' ? safeText(message.goal, 180) : '',
-      mode: 'recording', openedAt: now, lastActivity: now, cutoff: null, base: path.placement,
+      session, process, take, goal: typeof message.goal === 'string' ? safeText(message.goal, 180) : '',
+      mode: 'recording', openedAt: now, period: session, periodStartedAt: now, lastActivity: now, cutoff: null, base: path.placement,
       disabled: [], debuggerTab: null, stopDetail: null,
     };
-    sources.clear();
+    await beginSources(session);
     selection.change(path.placement.window, path.placement.tab, true);
     debuggerBodies = true;
-    await save(state, [{ event: draft(state, state.base, 'session.start', { goal: state.goal, url: path.url }) }]);
+    await save(state, [{ event: draft(state, state.base, 'session.start', { goal: state.goal, url: path.url }, uuidv7(), now) }]);
     await scheduleIdle(state);
     await badge(state);
     return state;
   });
-  const omitted = await refresh(true);
-  if (omitted) await browserEvent('dropped', started.base, { count: omitted, kind: 'capture.source.unavailable' });
+  await reportUnavailable(started.session, await refresh(true));
   return started;
+}
+
+async function finishPause(paused: Recording): Promise<void> {
+  await setDebugger(false, undefined, paused);
+  const result = await flushSources(paused);
+  await serial(async () => {
+    const state = await current();
+    if (state?.session !== paused.session || state.mode !== 'paused' || state.period !== paused.period || !state.pausePending) return;
+    await settleSources(state.session, result.period, result.settled);
+    const warnings = flushWarnings(paused, result);
+    await save({ ...state, pausePending: false, ...(warnings.length ? { deliveryIncomplete: true } : {}) },
+      warnings.map((event) => ({ event })));
+  });
 }
 
 async function pause(automatic: boolean): Promise<Recording | null> {
@@ -186,18 +269,14 @@ async function pause(automatic: boolean): Promise<Recording | null> {
       await scheduleIdle(state);
       return null;
     }
-    const next: Recording = { ...state, mode: 'paused', cutoff: Date.now() };
-    await save(next, [{ event: draft(next, next.base, 'session.pause', { reason: automatic ? 'idle' : 'user' }) }]);
+    const cutoff = Date.now();
+    const next: Recording = { ...state, mode: 'paused', cutoff, pausePending: true };
+    await save(next, [{ event: draft(next, next.base, 'session.pause', { reason: automatic ? 'idle' : 'user', cutoff }, uuidv7(), cutoff) }]);
     await chrome.alarms.clear(IDLE_ALARM);
     await badge(next);
     return next;
   });
-  if (paused) {
-    await setDebugger(false);
-    const lost = await flushSources();
-    if (lost) await serial(async () => (await core()).log.append([{ event: draft(paused, paused.base,
-      'dropped', { count: lost, kind: 'delivery.flush.unconfirmed' }) }]));
-  }
+  if (paused) await finishPause(paused);
   return paused ? current() : paused;
 }
 
@@ -205,35 +284,51 @@ async function resume(): Promise<Recording> {
   const state = await serial(async () => {
     const previous = await current();
     if (previous?.mode !== 'paused') throw new Error('Сессия должна быть на паузе.');
-    const next: Recording = { ...previous, mode: 'recording', cutoff: null, lastActivity: Date.now() };
-    await save(next, [{ event: draft(next, next.base, 'session.resume', { reason: 'user' }) }]);
+    const now = Date.now();
+    const period = uuidv7();
+    const next: Recording = { ...previous, mode: 'recording', period, periodStartedAt: now, cutoff: null, pausePending: false, lastActivity: now };
+    await save(next, [{ event: draft(next, next.base, 'session.resume', { reason: 'user' }, period, now) }]);
     await scheduleIdle(next);
     await badge(next);
     return next;
   });
-  await refresh();
+  await reportUnavailable(state.session, await refresh());
   return state;
 }
 
-function stop(detail?: DroppedSummary): Promise<null> {
+async function matchesBudget(state: Recording, signal: BudgetSignal): Promise<boolean> {
+  if (state.session !== signal.session || state.mode !== 'recording') return false;
+  const period = await activePeriod((await core()).log, state);
+  return (!signal.period || signal.period === period.id) && signal.cutoff >= period.from;
+}
+
+function stop(detail?: DroppedSummary, budget?: BudgetSignal): Promise<null> {
   stopOperation ??= (async () => {
     const stopping = await serial(async () => {
       const state = await current();
       if (!state) return null;
-      const next: Recording = { ...state, mode: 'stopping', cutoff: state.cutoff ?? Date.now(), stopDetail: state.stopDetail ?? detail ?? null };
+      if (budget && !await matchesBudget(state, budget)) return null;
+      const cutoff = state.cutoff ?? (budget ? Math.min(budget.cutoff, Date.now() + 1) : Date.now());
+      const next: Recording = { ...state, mode: 'stopping', cutoff, stopDetail: state.stopDetail ?? detail ?? null };
       await save(next);
+      await badge(next, Boolean(next.stopDetail));
       return next;
     });
     if (!stopping) return null;
     await setDebugger(false);
-    const missed = await flushSources();
+    const result = await flushSources(stopping);
     await serial(async () => {
       const state = await current();
       if (state?.session !== stopping.session) return;
-      const items = [];
-      if (missed) items.push({ event: draft(state, state.base, 'dropped', { count: missed, kind: 'delivery.flush.unconfirmed' }) });
+      const warnings = flushWarnings(state, result);
+      const items = warnings.map((event) => ({ event }));
+      const { log } = await core();
+      const [last] = await log.recent(state.session, 1);
+      const incomplete = Boolean(state.deliveryIncomplete || warnings.length || state.stopDetail);
       if (state.stopDetail) items.push({ event: draft(state, state.base, 'dropped', { ...state.stopDetail }) });
-      items.push({ event: draft(state, state.base, 'session.stop', { reason: state.stopDetail ? 'budget' : 'user', cutoff: state.cutoff }) });
+      items.push({ event: draft(state, state.base, 'session.stop', { reason: state.stopDetail ? 'budget' : 'user',
+        cutoff: state.cutoff, sealed: true, incomplete, recorded: (last?.seq ?? 0) + items.length,
+        ...(state.stopDetail ? { stop_detail: state.stopDetail } : {}) }) });
       await save(null, items);
       await chrome.alarms.clear(IDLE_ALARM);
       await badge(null, Boolean(state.stopDetail));
@@ -250,6 +345,7 @@ async function previousRecording(session: string): Promise<Recording | null> {
   if (!opened || !stopped) return null;
   return { session, process: opened.process, take: opened.take, goal: '', mode: 'stopping', openedAt: opened.ts,
     lastActivity: opened.ts, cutoff: typeof stopped.data.cutoff === 'number' ? stopped.data.cutoff : stopped.ts,
+    deliveryIncomplete: stopped.data.incomplete === true,
     base: { tab: opened.tab, window: opened.window, frame: opened.frame, nav: opened.nav }, disabled: [], debuggerTab: null, stopDetail: null };
 }
 
@@ -272,6 +368,33 @@ async function receiveBatch(message: BatchMessage, sender: chrome.runtime.Messag
     else if (result.degraded) void refresh().catch(report);
   }
   return { ok: result.ok };
+}
+
+function receiveDeparture(message: SourceDeparture, sender: chrome.runtime.MessageSender): Promise<{ ok: boolean }> {
+  return serial(async () => {
+    const state = await current();
+    if (state?.session !== message.session || !sender.documentId) return { ok: false };
+    await rememberDeparture(state.session, sender.documentId, message);
+    return { ok: true };
+  });
+}
+
+async function receiveBudget(signal: BudgetSignal, key?: string): Promise<{ ok: boolean }> {
+  await stop(signal.detail, signal);
+  if (key) await chrome.storage.local.remove(key);
+  return { ok: true };
+}
+
+async function storedBudget(state: Recording): Promise<boolean> {
+  const key = BUDGET_SIGNAL_PREFIX + state.session;
+  const stored = await chrome.storage.local.get(key).catch(() => undefined);
+  const signal: unknown = stored?.[key];
+  if (!isBudgetSignal(signal) || !await matchesBudget(state, signal)) {
+    if (stored?.[key] !== undefined) await chrome.storage.local.remove(key);
+    return false;
+  }
+  await receiveBudget(signal, key);
+  return true;
 }
 
 async function browserEvent(type: string, placement: Placement, data: JsonObject = {}): Promise<void> {
@@ -297,14 +420,15 @@ async function disconnectDebugger(tabId: number): Promise<boolean> {
   return (await beforeDeadline(completion, performance.now() + DEBUGGER_WAIT_MS)) === true;
 }
 
-async function setDebugger(enabled: boolean, tabId?: unknown): Promise<void> {
+async function setDebugger(enabled: boolean, tabId?: unknown, expected?: Recording): Promise<void> {
   const refreshNeeded = await serial(async () => {
     const state = await current();
-    if (!state) return false;
+    if (!state || (expected && (expected.session !== state.session || expected.period !== state.period
+      || expected.mode !== state.mode))) return false;
     if (!enabled) {
       if (state.debuggerTab !== null) {
         const confirmed = await disconnectDebugger(state.debuggerTab);
-        await save({ ...state, debuggerTab: null }, confirmed ? [] : [{ event: draft(state, state.base,
+        await save({ ...state, debuggerTab: null, ...(confirmed ? {} : { deliveryIncomplete: true }) }, confirmed ? [] : [{ event: draft(state, state.base,
           'dropped', { count: 1, kind: 'net.debugger.detach.unconfirmed' }) }]);
       }
       return state.mode === 'recording';
@@ -317,13 +441,15 @@ async function setDebugger(enabled: boolean, tabId?: unknown): Promise<void> {
     if (debuggerSource) throw new Error('Сначала отключите захват HAR.');
     if (detaching.has(id)) throw new Error('Браузер ещё отключает HAR в этой вкладке.');
     debuggerBodies = !state.disabled.includes('response-bodies');
+    const period = (await activePeriod((await core()).log, state)).id;
     const receive = (records: LocalRecord[], frame: string | null): void => {
       void serial(async () => {
         const now = await current();
         if (now?.session !== state.session) return;
         const placed = lastRoute(id) ?? context;
         const payload = frame ? records.map((entry) => ({ ...entry, data: { ...entry.data, cdp_frame: frame } })) : records;
-        await ingest(now, placed, { channel: CAPTURE_CHANNEL, op: 'batch', session: now.session, token: now.session, url: placed.url, records: payload });
+        await ingest(now, placed, { channel: CAPTURE_CHANNEL, op: 'batch', session: now.session, period,
+          token: now.session, url: placed.url, records: payload });
       }).catch(report);
     };
     const closed = (): void => { void serial(async () => {
@@ -341,6 +467,11 @@ async function setDebugger(enabled: boolean, tabId?: unknown): Promise<void> {
   if (refreshNeeded) await refresh();
 }
 
+function requiresConfirmation(entry: TraceEvent): boolean {
+  if (entry.type === 'net') return networkTransportEffect(entry.data.method) === 'mutating';
+  return entry.data.effect === 'mutating' && (entry.type === 'click' || entry.type === 'submit');
+}
+
 async function addMark(message: ControlMessage): Promise<void> {
   await serial(async () => {
     const state = await current();
@@ -353,7 +484,9 @@ async function addMark(message: ControlMessage): Promise<void> {
       await log.append([{ event: draft(state, state.base, 'annotate', { text: title, step: latest?.id ?? null }) }]);
     } else {
       const item = typeof message.id === 'string' ? await log.get(message.id) : null;
-      if (item?.session !== state.session || item.data.effect !== 'mutating') throw new Error('Изменяющий шаг не найден.');
+      if (item?.session !== state.session || !requiresConfirmation(item)) {
+        throw new Error('Изменяющий шаг не найден.');
+      }
       const confirmed = (await log.recent(state.session, 1000, 'effect.confirm')).some((event) => event.data.event === item.id);
       if (!confirmed) await log.append([{ event: draft(state, state.base, 'effect.confirm', { event: item.id, confirmed: true }) }]);
     }
@@ -374,11 +507,17 @@ async function control(message: ControlMessage): Promise<unknown> {
     const sessions = await log.sessions();
     const recent = state ? await log.recent(state.session, 100) : [];
     const confirmed = new Set(recent.filter((entry) => entry.type === 'effect.confirm').map((entry) => entry.data.event));
-    const effects = recent.filter((entry) => ['net', 'click', 'submit'].includes(entry.type) && entry.data.effect === 'mutating' && !confirmed.has(entry.id));
-    return { state, sessions, effects: effects.slice(0, 8), encryption: await vault.encryptionEnabled() };
+    const effects = recent.filter((entry) => !confirmed.has(entry.id) && requiresConfirmation(entry));
+    const [snapshots, encryption] = await Promise.all([
+      exportSnapshots(sessions.filter((session) => session.session !== state?.session),
+        isUuidV7(message.referenceSession) ? message.referenceSession : undefined), vault.encryptionEnabled(),
+    ]);
+    return { state, sessions, snapshots, effects: effects.slice(0, 8), encryption,
+      runtime: { version: packageInfo.version, rules: RULES_VERSION } };
   }
   if (message.op === 'inspect' && isUuidV7(message.session)) return readEntries(message.session);
-  if (message.op === 'references' && isUuidV7(message.session)) return discloseOptions(message.session);
+  if (message.op === 'references' && isUuidV7(message.session)) return discloseOptions(message.session, message.through);
+  if (message.op === 'revisions' && isUuidV7(message.session)) return exportRevisions(message.session);
   if (message.op === 'export') return downloadBundle(message);
   if (message.op === 'screenshot') return screenshot();
   if (message.op === 'purge' && isUuidV7(message.session)) {
@@ -396,9 +535,13 @@ function report(_error: unknown): void {
 
 chrome.runtime.onMessage.addListener((message: unknown, sender, respond) => {
   if (sender.id !== chrome.runtime.id || !message || typeof message !== 'object') return false;
-  const input = message as { channel?: unknown; op?: unknown };
+  const input = message as { channel?: unknown; op?: unknown; token?: unknown };
   if (input.channel === CAPTURE_CHANNEL && senderTab(sender)) {
-    const task = input.op === 'scope' ? scope(sender) : input.op === 'batch' && isBatch(input) ? receiveBatch(input, sender) : null;
+    let task: Promise<unknown> | null = null;
+    if (input.op === 'scope') task = scope(sender, input.token);
+    else if (input.op === 'batch' && isBatch(input)) task = receiveBatch(input, sender);
+    else if (input.op === 'depart' && isDeparture(input)) task = receiveDeparture(input, sender);
+    else if (input.op === 'budget-stop' && isBudgetSignal(input)) task = receiveBudget(input);
     if (!task) return false;
     void task.then(respond, (error: unknown) => { report(error); respond({ ok: false }); });
     return true;
@@ -408,6 +551,15 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, respond) => {
     respond({ ok: false, error: error instanceof Error ? safeText(error.message, 180) : 'Локальная операция прервана.' });
   });
   return true;
+});
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== 'local') return;
+  for (const [key, change] of Object.entries(changes)) {
+    if (!key.startsWith(BUDGET_SIGNAL_PREFIX)) continue;
+    const value: unknown = change.newValue;
+    if (isBudgetSignal(value) && key === BUDGET_SIGNAL_PREFIX + value.session) void receiveBudget(value, key).catch(report);
+  }
 });
 
 function toggle(): void {
@@ -421,17 +573,20 @@ void serial(async () => {
   if (!state) return { state, refreshNeeded: false };
   if (state.debuggerTab === null) return { state, refreshNeeded: false };
   const confirmed = await disconnectDebugger(state.debuggerTab);
-  const recovered = { ...state, debuggerTab: null };
+  const recovered = { ...state, debuggerTab: null, ...(confirmed ? {} : { deliveryIncomplete: true }) };
   const items = [{ event: draft(state, state.base, 'dropped', { count: 0, kind: 'net.debugger.worker_restart' }) }];
   if (!confirmed) items.push({ event: draft(state, state.base, 'dropped', { count: 1, kind: 'net.debugger.detach.unconfirmed' }) });
   await save(recovered, items);
   return { state: recovered, refreshNeeded: recovered.mode !== 'stopping' };
 }).then(async ({ state, refreshNeeded }) => {
   if (state?.mode === 'stopping') await stop();
+  else if (state?.mode === 'paused' && state.pausePending) await finishPause(state);
+  else if (state?.mode === 'recording' && await storedBudget(state)) return;
   else if (refreshNeeded) await refresh();
 }).catch(report);
 chrome.runtime.onStartup.addListener(() => { void current().then(async (state) => {
   if (state?.mode === 'stopping') await stop();
+  else if (state?.mode === 'recording' && await storedBudget(state)) return;
   else if (state?.mode === 'recording') { await scheduleIdle(state); await badge(state); await refresh(true); }
   else await badge(state);
 }).catch(report); });
@@ -477,7 +632,6 @@ chrome.tabs.onRemoved.addListener((tab, { windowId }) => {
   detaching.delete(tab);
   const previous = lastRoute(tab);
   forgetTab(tab);
-  for (const [key, value] of sources) if (value.tabId === tab) sources.delete(key);
   if (tab > 0 && windowId > 0) void browserEvent('tab.close', previous?.placement ?? { tab, window: windowId, frame: 'f0', nav: uuidv7() }).catch(report);
 });
 
@@ -493,6 +647,11 @@ function navigating(event: Navigation, cause: string): void {
     const ts = Math.max(0, Math.round(event.timeStamp));
     const path = await route(event.tabId, tab.windowId, event.frameId, event.documentId ?? '', event.url,
       event.frameId === 0 ? event.url : tab.url ?? '', { navigationAt: ts });
+    if (path.allowed && cause !== 'history' && cause !== 'fragment') {
+      const period = (await activePeriod((await core()).log, state)).id;
+      await rememberSource(state.session, { tabId: event.tabId, frameId: event.frameId, documentId: path.document,
+        placement: path.placement, period });
+    }
     const items = [{ event: draft(state, path.placement, 'navigate', { url: path.url, from: earlier?.url ?? '', cause,
       blocked: !path.allowed }, uuidv7(), ts) }];
     if (!path.allowed) items.push({ event: draft(state, path.placement, 'dropped', { count: 1,

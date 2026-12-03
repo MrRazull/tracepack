@@ -34,6 +34,8 @@ export interface PreparedValue {
 
 export interface Vault {
   prepareValue(input: RawValueInput): Promise<PreparedValue>;
+  hasRaw(session: string, ref?: string): Promise<boolean>;
+  availableRefs(session: string, refs: readonly string[]): Promise<ReadonlySet<string>>;
   readRaw(ref: string): Promise<string | null>;
   setEncryption(enabled: boolean): Promise<void>;
   encryptionEnabled(): Promise<boolean>;
@@ -129,6 +131,23 @@ export function createVault(
       }
       staged.set(prepared, { ref, payload });
       return prepared;
+    },
+
+    async hasRaw(session, ref) {
+      if (ref !== undefined) assertRawRef(ref);
+      const key = ref === undefined ? IDBKeyRange.bound([session, ''], [session, '\uffff']) : [session, ref];
+      return transaction(db, [STORES.vault], 'readonly', async (tx) =>
+        (await requestResult(tx.objectStore(STORES.vault).getKey(key))) !== undefined);
+    },
+
+    async availableRefs(session, refs) {
+      const unique = [...new Set(refs)];
+      if (!unique.length) return new Set();
+      return transaction(db, [STORES.vault], 'readonly', async (tx) => {
+        const store = tx.objectStore(STORES.vault);
+        const keys = await Promise.all(unique.map((ref) => requestResult(store.getKey([session, ref]))));
+        return new Set(unique.filter((_ref, index) => keys[index] !== undefined));
+      });
     },
 
     async readRaw(ref) {

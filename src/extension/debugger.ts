@@ -1,14 +1,14 @@
-import { isExactRequestUrl, isTextBody, networkRecords, textBody } from '../capture/net-data.js';
+import { bodylessResponse, isExactRequestUrl, isTextBody, networkRecords, responseHeaders, textBody } from '../capture/net-data.js';
 import type { WireNetwork } from '../capture/net-data.js';
 import { safeText, safeUrl } from '../capture/privacy.js';
 import type { CaptureSource, LocalRecord } from '../capture/protocol.js';
 import { CAPTURE_LIMITS } from '../core/budget.js';
 import { uuidv7 } from '../core/ids.js';
+import type { NetworkCaptureState } from '../schema/events.js';
 
 interface Entry {
   packet: WireNetwork;
   mime: string;
-  time: number;
   frame: string | null;
   initialUrlExact: boolean;
   redirected: boolean;
@@ -20,6 +20,24 @@ chrome.debugger.onDetach.addListener((source) => activeSource?.onDetach(source))
 
 function record(input: unknown): Record<string, unknown> {
   return input && typeof input === 'object' ? input as Record<string, unknown> : {};
+}
+
+function observeResponse(entry: Entry, response: Record<string, unknown>): void {
+  const status = response.status;
+  if (typeof status !== 'number' || !Number.isInteger(status) || status < 100 || status > 599) return;
+  const headers = record(response.headers);
+  let mime: unknown;
+  let length: unknown;
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === 'content-type') mime = headers[key];
+    if (key.toLowerCase() === 'content-length') length = headers[key];
+  }
+  const packet = entry.packet;
+  packet.status = status;
+  packet.headers = responseHeaders(mime, length);
+  packet.headersAt = Math.max(packet.started, Date.now());
+  packet.duration = packet.headersAt - packet.started;
+  if (bodylessResponse(packet.method, status)) packet.responseOutcome = 'empty';
 }
 
 export class DebuggerCapture implements CaptureSource {
@@ -58,13 +76,14 @@ export class DebuggerCapture implements CaptureSource {
   #cleanup(): void {
     this.#started = false;
     if (activeSource === this) activeSource = null;
-    for (const entry of this.#requests.values()) this.#finish(entry, ['net.inflight']);
+    for (const entry of this.#requests.values()) this.#finish(entry, ['net.inflight'], 'inflight');
     this.#requests.clear();
     this.#dialog = null;
   }
 
-  #finish(entry: Entry, losses: string[]): void {
-    entry.packet.duration = Math.max(0, performance.now() - entry.time);
+  #finish(entry: Entry, losses: string[], state: NetworkCaptureState = 'response'): void {
+    if (state !== 'inflight') entry.packet.duration = Math.max(entry.packet.duration, Date.now() - entry.packet.started);
+    entry.packet.captureState = state;
     entry.packet.responseOutcome ??= 'unavailable';
     entry.packet.losses.push(...losses);
     this.emit(networkRecords(entry.packet), entry.frame);
@@ -100,12 +119,12 @@ export class DebuggerCapture implements CaptureSource {
       const previous = this.#requests.get(id);
       const redirectResponse = data.redirectResponse;
       if (previous) {
-        const redirect = record(redirectResponse);
-        if (typeof redirect.status === 'number') previous.packet.status = redirect.status;
-        previous.redirected = true;
-        delete previous.packet.requestUrlExact;
-        previous.packet.responseOutcome = 'unavailable';
-        this.#finish(previous, ['net.response_body.unavailable']);
+        if (redirectResponse) {
+          observeResponse(previous, record(redirectResponse));
+          previous.packet.redirected = true;
+          delete previous.packet.requestUrlExact;
+          this.#finish(previous, ['net.response_body.unavailable']);
+        } else this.#finish(previous, ['net.inflight'], 'inflight');
         this.#requests.delete(id);
       }
       const req = record(data.request);
@@ -116,13 +135,13 @@ export class DebuggerCapture implements CaptureSource {
       }
       const httpMethod = req.method.toUpperCase();
       const url = safeUrl(req.url);
-      const followedRedirect = redirectResponse !== undefined || previous !== undefined;
+      const followedRedirect = Boolean(redirectResponse);
       const initialUrlExact = Boolean(url) && isExactRequestUrl(req.url, url);
       const entry: Entry = {
         packet: { kind: 'debugger', method: /^[A-Z][A-Z0-9_-]{0,31}$/.test(httpMethod) ? httpMethod : 'UNKNOWN', url,
           status: null, started: Date.now(), duration: 0, request: null, response: null, losses: [],
           responseOutcome: 'unavailable' },
-        mime: '', time: performance.now(), frame: typeof data.frameId === 'string' ? data.frameId : null,
+        mime: '', frame: typeof data.frameId === 'string' ? data.frameId : null,
         initialUrlExact, redirected: followedRedirect,
       };
       if (url && typeof req.postData === 'string') {
@@ -137,24 +156,24 @@ export class DebuggerCapture implements CaptureSource {
     if (!entry) return;
     if (method === 'Network.responseReceived') {
       const response = record(data.response);
-      if (typeof response.status === 'number' && response.status >= 100 && response.status <= 599) entry.packet.status = response.status;
+      observeResponse(entry, response);
+      entry.packet.redirected = entry.redirected;
       if (typeof response.mimeType === 'string') entry.mime = response.mimeType.slice(0, 128);
       if (entry.packet.status !== null && typeof response.url === 'string' && entry.initialUrlExact && !entry.redirected
         && isExactRequestUrl(response.url, entry.packet.url)) entry.packet.requestUrlExact = true;
       else delete entry.packet.requestUrlExact;
     } else if (method === 'Network.loadingFailed') {
       this.#requests.delete(id);
-      entry.packet.responseOutcome = 'unavailable';
-      this.#finish(entry, ['net.response_body.unavailable']);
+      const aborted = data.canceled === true || data.errorText === 'net::ERR_ABORTED';
+      this.#finish(entry, [aborted ? 'net.request.aborted' : 'net.request.failed'], aborted ? 'aborted' : 'failed');
     } else if (method === 'Network.loadingFinished') void this.#readResponse(id, entry);
   }
 
   async #readResponse(id: string, entry: Entry): Promise<void> {
     let loss: string[] = [];
     const status = entry.packet.status;
-    const bodyless = status !== null && (entry.packet.method === 'HEAD' || [204, 205, 304].includes(status));
-    if (bodyless) entry.packet.responseOutcome = 'empty';
-    else if (entry.packet.url && isTextBody(entry.mime)) {
+    if (bodylessResponse(entry.packet.method, status)) entry.packet.responseOutcome = 'empty';
+    else if (status !== null && entry.packet.url && isTextBody(entry.mime)) {
       entry.packet.responseOutcome = 'unavailable';
       if (this.useBodies()) {
         try {

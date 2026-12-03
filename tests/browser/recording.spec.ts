@@ -46,7 +46,7 @@ test('запись между вкладками, переход SPA, API и п�
     const copy = events.find((event) => event.type === 'clipboard.copy')!;
     const paste = events.find((event) => event.type === 'clipboard.paste')!;
     expect(copy).toBeDefined();
-    expect(paste).toBeDefined();
+    expect(paste, JSON.stringify(events.map(({ seq, type, dropped }) => ({ seq, type, dropped })))).toBeDefined();
     const value = paste.data.value;
     expect(isValueRef(value)).toBe(true);
     expect(value).toMatchObject({ origin: { kind: 'clipboard', from: { event: copy.id, tab: copy.tab } } });

@@ -1,6 +1,7 @@
 import { openTracepackCore } from '../core/index.js';
 import type { AppendItem, OptionalCapture, TracepackCore } from '../core/index.js';
 import { uuidv7 } from '../core/ids.js';
+import { CAPTURE_BOOTSTRAP_KEY } from '../capture/protocol.js';
 import type { DroppedSummary, EventDraft, JsonObject } from '../schema/events.js';
 
 export interface Placement extends JsonObject { tab: number; window: number; frame: string; nav: string; }
@@ -12,8 +13,12 @@ export interface Recording extends JsonObject {
   goal: string;
   mode: 'recording' | 'paused' | 'stopping';
   openedAt: number;
+  period?: string;
+  periodStartedAt?: number;
   lastActivity: number;
   cutoff: number | null;
+  pausePending?: boolean;
+  deliveryIncomplete?: boolean;
   base: Placement;
   disabled: OptionalCapture[];
   debuggerTab: number | null;
@@ -48,8 +53,14 @@ export async function current(): Promise<Recording | null> {
 }
 
 export async function save(state: Recording | null, items: readonly AppendItem[] = []): Promise<void> {
+  const changed = active?.mode !== state?.mode || active?.period !== state?.period || active?.session !== state?.session;
   await (await core()).log.append(items, { checkpoint: state });
   active = state;
+  if (changed) {
+    const bootstrap = state?.mode === 'recording' && state.period && state.periodStartedAt !== undefined
+      ? { session: state.session, period: state.period, from: state.periodStartedAt } : null;
+    await chrome.storage.local.set({ [CAPTURE_BOOTSTRAP_KEY]: bootstrap }).catch(() => undefined);
+  }
 }
 
 export function draft(recording: Recording, placement: Placement, type: string, data: JsonObject = {},

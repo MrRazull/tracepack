@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isExactRequestUrl, isWireNetwork, networkRecords, textBody } from '../src/capture/net-data.js';
+import { isExactRequestUrl, isWireNetwork, networkRecords, responseHeaders, textBody, xhrJsonBody } from '../src/capture/net-data.js';
 import type { WireNetwork } from '../src/capture/net-data.js';
 
 function packet(overrides: Partial<WireNetwork> = {}): WireNetwork {
@@ -16,6 +16,42 @@ function netData(input: WireNetwork): Record<string, unknown> {
 }
 
 describe('network evidence', () => {
+  it('сохраняет только полученные статус и безопасные заголовки при остановке наблюдения', () => {
+    const headers = responseHeaders('Text/Plain; charset=utf-8; private=fixture', '125');
+    expect(headers).toEqual({ 'content-type': 'text/plain', 'content-length': 125 });
+    expect(responseHeaders('text/fixture@example.test', '9e8')).toEqual({});
+    const partial = packet({ headers, headersAt: 1_010, captureState: 'inflight', losses: ['net.inflight'] });
+    expect(isWireNetwork(partial)).toBe(true);
+    expect(netData(partial)).toMatchObject({ status: 200, capture_state: 'inflight', headers_at: 1_010,
+      response_headers: headers, response_body_status: 'unavailable', transport_effect: 'read' });
+    expect(isWireNetwork({ ...partial, headers: { 'set-cookie': 'fixture' } })).toBe(false);
+    expect(isWireNetwork({ ...partial, status: null })).toBe(false);
+    expect(isWireNetwork({ ...partial, headersAt: 1_021 })).toBe(false);
+    expect(isWireNetwork({ ...partial, captureState: 'unknown' })).toBe(false);
+  });
+
+  it('снимает ограниченный снимок разобранного XHR JSON без вызова геттеров и toJSON страницы', () => {
+    const value = { ok: true, rows: [{ id: 25 }], accessToken: 'credential-fixture',
+      get label() { throw new Error('Вызван геттер страницы'); },
+      toJSON() { throw new Error('Вызван сериализатор страницы'); },
+      large: 'x'.repeat(1_000_000) };
+    const body = xhrJsonBody(value);
+    expect(body?.truncated).toBe(true);
+    expect(body?.text).not.toContain('credential-fixture');
+    expect(body?.text).not.toContain('accessToken');
+    expect(body?.text?.length).toBeLessThan(160);
+    const data = netData(packet({ response: body }));
+    expect(data).toMatchObject({ response_body_status: 'truncated', res_shape: { ok: 'boolean', rows: [{ id: 'number' }] } });
+    expect(netData(packet({ response: xhrJsonBody({ ok: true, rows: [{ id: 25 }] }) }))).toMatchObject({
+      response_body_status: 'captured', res_shape: { ok: 'boolean', rows: [{ id: 'number' }] },
+    });
+    for (const primitive of [0, false, 'null', '']) {
+      expect(netData(packet({ response: xhrJsonBody(primitive) })).response_body_status).toBe('captured');
+    }
+    expect(xhrJsonBody(null)).toBeNull();
+    expect(netData(packet({ response: xhrJsonBody(null) })).response_body_status).toBe('unavailable');
+  });
+
   it('distinguishes JSON null, empty, captured, invalid JSON, and a truncated body', () => {
     expect(netData(packet({ response: textBody('null', 'application/json') })).response_body_status).toBe('json_null');
     expect(netData(packet({ response: textBody('', 'application/json') })).response_body_status).toBe('empty');

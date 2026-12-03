@@ -48,6 +48,7 @@ export class CaptureBudget {
     }
 
     if (sample.queueSize > CAPTURE_LIMITS.queueEvents) return this.#stop('budget.queue');
+    if (sample.bufferedBytes > CAPTURE_LIMITS.ramBytes) return this.#stop('budget.queue_bytes');
 
     this.#startMs ??= sample.atMs;
     this.#lastMs = sample.atMs;

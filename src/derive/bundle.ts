@@ -1,16 +1,17 @@
 import { sha1Fingerprint } from '../capture/dom/fingerprint.js';
 import { CAPTURE_LIMITS } from '../core/budget.js';
-import { zipFiles } from '../export/zip.js';
-import { isElementFingerprint, isTraceEvent, isValueRef } from '../schema/events.js';
+import { ZipSizeError, zipFiles } from '../export/zip.js';
+import type { ExportSnapshot } from '../export/revisions.js';
+import { isElementFingerprint, isTraceEvent, isValueRef, networkTransportEffect } from '../schema/events.js';
 import type { JsonObject, JsonValue, TraceEvent, ValueRef } from '../schema/events.js';
 import { byteSize, jsonObject, stableJson } from './json.js';
 import { redactEvent } from './redact.js';
 import { repairSchema } from './repair.js';
 import { debuggerHar } from './har.js';
-import { excludedNetwork, verifyOutcomes } from './outcomes.js';
+import { correlatedNetworkAction, excludedNetwork, verifyOutcomes } from './outcomes.js';
 
-export const RULES_VERSION = 6;
-export type RulesVersion = 1 | 2 | 3 | 4 | 5 | 6;
+export const RULES_VERSION = 7;
+export type RulesVersion = 1 | 2 | 3 | 4 | 5 | 6 | 7;
 
 interface Step extends JsonObject {
   id: string;
@@ -28,6 +29,7 @@ interface Step extends JsonObject {
   confirmations: string[];
   execution?: 'observe';
   action_ref?: string;
+  triggered_by?: string;
 }
 
 interface ValueEntry extends JsonObject {
@@ -59,8 +61,22 @@ class BundleBudgetError extends RangeError {
   constructor(limit: number) { super('Бандл превышает ' + limit + ' байт.'); }
 }
 
-function exportAudit(files: Record<string, string>, events: readonly TraceEvent[]): void {
+export interface Disclosure {
+  file: string;
+  receipt: TraceEvent;
+}
+
+export interface DownloadContext {
+  revisions: ExportSnapshot[];
+  disclosure?: Disclosure;
+}
+
+export function exportAudit(files: Record<string, string>, events: readonly TraceEvent[], disclosure?: Disclosure): void {
   const audit = events.filter((event) => event.type.startsWith('export.'));
+  if (disclosure) {
+    audit.push(redactEvent(disclosure.receipt));
+    files['disclosure.json'] = disclosure.file;
+  }
   if (audit.length) files['export.log'] = audit.map((event) => stableJson({ event: event.id, ts: event.ts, type: event.type, data: event.data })).join('\n') + '\n';
 }
 
@@ -196,20 +212,32 @@ function variations(steps: readonly Step[], events: ReadonlyMap<string, TraceEve
     && new Set(examples.map((item) => item.hash)).size > 1).map((examples) => ({ field: examples[0]!.field!, examples }));
 }
 
-function groupApi(events: readonly TraceEvent[], aliases: ReadonlyMap<string, Step>, confirms: ReadonlyMap<string, string[]>,
-  excluded?: ReadonlyMap<string, string>): ApiEntry[] {
+function groupApi(events: readonly TraceEvent[], byId: ReadonlyMap<string, TraceEvent>, aliases: ReadonlyMap<string, Step>, confirms: ReadonlyMap<string, string[]>,
+  rules: RulesVersion, excluded?: ReadonlyMap<string, string>): ApiEntry[] {
   const grouped = new Map<string, ApiEntry>();
   for (const event of events) {
     if (event.type !== 'net') continue;
-    const { method = null, url = null, status = null, effect = null, req_shape = [], res_shape = {} } = event.data;
-    const key = stableJson([method, url, status, effect, req_shape, res_shape]);
-    const item = grouped.get(key) ?? { id: event.id, method, url, status, effect, req_shape, res_shape, observations: [], steps: [] };
+    const { method = null, url = null, status = null, req_shape = [], res_shape = {} } = event.data;
+    const effect = rules >= 7 ? networkTransportEffect(method) : event.data.effect ?? null;
+    const facts: JsonObject = {};
+    if (rules >= 7) {
+      facts.effect_basis = 'http_method';
+      facts.response_body_status = event.data.response_body_status ?? 'unknown';
+      for (const field of ['capture_state', 'response_headers', 'redirected']) {
+        if (event.data[field] !== undefined) facts[field] = event.data[field]!;
+      }
+    }
+    const key = stableJson([method, url, status, effect, req_shape, res_shape, facts]);
+    const item = grouped.get(key) ?? { id: event.id, method, url, status, effect, req_shape, res_shape, ...facts, observations: [], steps: [] };
     item.observations.push(event.id);
-    const trigger = jsonObject(event.data.initiator)?.event;
+    const trigger = rules >= 7 ? correlatedNetworkAction(event, byId, true)?.id : jsonObject(event.data.initiator)?.event;
     const step = typeof trigger === 'string' ? aliases.get(trigger) : undefined;
     if (step && !item.steps.includes(step.id)) item.steps.push(step.id);
     if (step && !excluded?.has(event.id)) {
-      if (effect === 'mutating') step.effect = 'mutating';
+      if (effect === 'mutating') {
+        step.effect = 'mutating';
+        if (rules >= 7) step.effect_basis = 'http_method';
+      }
       const activated = typeof step.triggered_by === 'string' ? aliases.get(step.triggered_by) : undefined;
       for (const confirmation of confirms.get(event.id) ?? []) {
         if (!step.confirmations.includes(confirmation)) step.confirmations.push(confirmation);
@@ -219,6 +247,24 @@ function groupApi(events: readonly TraceEvent[], aliases: ReadonlyMap<string, St
     grouped.set(key, item);
   }
   return [...grouped.values()];
+}
+
+function markObservedRangeClicks(steps: readonly Step[], byId: ReadonlyMap<string, TraceEvent>): void {
+  const selections = new Map<string, Step>();
+  for (const step of steps) {
+    const event = byId.get(step.id)!;
+    const element = event.data.element;
+    if (!isElementFingerprint(element) || element.attrs.type?.toLowerCase() !== 'range') continue;
+    if (step.operation === 'select' && isValueRef(event.data.value)) selections.set(step.id, step);
+    if (step.operation !== 'click' || typeof event.data.range_change !== 'string') continue;
+    const selection = selections.get(event.data.range_change);
+    if (!selection || selection.session !== step.session || selection.window !== step.window || selection.tab !== step.tab
+      || selection.frame !== step.frame || selection.nav !== step.nav) continue;
+    const changed = byId.get(selection.id)!;
+    if (changed.ts > event.ts || !isElementFingerprint(changed.data.element) || changed.data.element.fp !== element.fp) continue;
+    step.execution = 'observe';
+    step.action_ref = selection.id;
+  }
 }
 
 function markObservedEnter(steps: readonly Step[], byId: ReadonlyMap<string, TraceEvent>, api: readonly ApiEntry[],
@@ -243,13 +289,32 @@ function markObservedEnter(steps: readonly Step[], byId: ReadonlyMap<string, Tra
 
 const markdown = (value: string): string => value.replace(/[\r\n\t]+/g, ' ').replace(/[\\<>[\]*_\u0060#|]/g, '\\$&').slice(0, 180);
 
-function recipe(steps: readonly Step[], byId: ReadonlyMap<string, TraceEvent>, starts: readonly TraceEvent[]): string {
+function markObservedClipboardKeys(steps: readonly Step[], byId: ReadonlyMap<string, TraceEvent>): void {
+  const operations = new Map([['c', 'clipboard.copy'], ['x', 'clipboard.cut'], ['v', 'clipboard.paste']]);
+  for (let index = 1; index < steps.length; index += 1) {
+    const key = steps[index - 1]!;
+    const clipboard = steps[index]!;
+    if (key.operation !== 'key' || key.session !== clipboard.session || key.tab !== clipboard.tab
+      || key.frame !== clipboard.frame || key.nav !== clipboard.nav) continue;
+    const event = byId.get(key.id)!;
+    const { ctrl, ctrlKey, meta, metaKey, key: pressed } = event.data;
+    if (!(ctrl || ctrlKey || meta || metaKey) || typeof pressed !== 'string'
+      || operations.get(pressed.toLowerCase()) !== clipboard.operation || byId.get(clipboard.id)!.ts - event.ts > 1200) continue;
+    key.execution = 'observe';
+    key.action_ref = clipboard.id;
+  }
+}
+
+function recipe(steps: readonly Step[], byId: ReadonlyMap<string, TraceEvent>, starts: readonly TraceEvent[], rules: RulesVersion): string {
   const lines = ['# Сценарий Tracepack', '', 'Файлы steps.json, values.json, verify.json и api.json связываются по идентификаторам.',
     'Для тестового хоста подставьте его origin, сохранив пути. Для значений без примера задайте входной параметр.',
     'Перед изменяющим шагом проверьте согласие на запуск. Поле triggered_by указывает на действие, уже вызвавшее отправку формы.',
   ];
   if (steps.some((step) => step.execution === 'observe')) {
     lines.push('Поле execution со значением observe обозначает наблюдение. Для изменения используйте шаг из action_ref один раз.');
+  }
+  if (rules >= 7 && steps.some((step) => step.operation === 'clipboard.paste')) {
+    lines.push('Для переноса значения между вкладками найдите origin.from.event в values.json. Считайте значение из элемента источника и заполните им целевое поле. Для текстового поля используйте текущее значение поля.');
   }
   let session = '';
   for (const [index, step] of steps.entries()) {
@@ -262,7 +327,11 @@ function recipe(steps: readonly Step[], byId: ReadonlyMap<string, TraceEvent>, s
     const element = event?.data.element;
     const subject = isElementFingerprint(element) ? element.name || element.text || element.path : event?.data.url ?? event?.data.key ?? event?.data.text;
     if (step.execution === 'observe') {
-      lines.push((index + 1) + '. Наблюдение «Enter». Для изменения используйте подтверждённое действие в следующем шаге.');
+      const observed = step.action_ref ? byId.get(step.action_ref)?.type : undefined;
+      const description = observed?.startsWith('clipboard.') ? 'Сочетание клавиш наблюдалось при переносе значения. Используйте связанный шаг.'
+        : step.operation === 'click' ? 'Клик завершил выбор значения ползунка. Итоговое значение указано в связанном шаге выбора.'
+        : 'Наблюдение «Enter». Для изменения используйте подтверждённое действие в следующем шаге.';
+      lines.push((index + 1) + '. ' + description);
       continue;
     }
     lines.push((index + 1) + '. ' + labels[step.operation] + (typeof subject === 'string' && subject ? ' «' + markdown(subject) + '»' : '')
@@ -271,8 +340,8 @@ function recipe(steps: readonly Step[], byId: ReadonlyMap<string, TraceEvent>, s
   return lines.join('\n') + '\n';
 }
 
-export function derive(log: readonly TraceEvent[], rulesVersion: RulesVersion = RULES_VERSION): TraceBundle {
-  if (rulesVersion !== 1 && rulesVersion !== 2 && rulesVersion !== 3 && rulesVersion !== 4 && rulesVersion !== 5 && rulesVersion !== 6) {
+export function derive(log: readonly TraceEvent[], rulesVersion: RulesVersion = RULES_VERSION, context?: DownloadContext): TraceBundle {
+  if (![1, 2, 3, 4, 5, 6, 7].includes(rulesVersion)) {
     throw new RangeError('Неизвестная версия правил Tracepack.');
   }
   const allEvents = ordered(log);
@@ -284,8 +353,13 @@ export function derive(log: readonly TraceEvent[], rulesVersion: RulesVersion = 
   const values = extractValues(events);
   const starts = events.filter((event) => event.type === 'session.start');
   const excluded = rulesVersion >= 6 ? excludedNetwork(events) : undefined;
-  const api = groupApi(events, aliases, confirms, excluded);
+  const api = groupApi(events, byId, aliases, confirms, rulesVersion, excluded);
   if (rulesVersion >= 4) markObservedEnter(steps, byId, excluded ? api.filter((item) => !excluded.has(item.id)) : api, events);
+  if (rulesVersion >= 7) {
+    markObservedRangeClicks(steps, byId);
+    markObservedClipboardKeys(steps, byId);
+    for (const step of steps) if (step.effect === 'mutating' && !step.effect_basis) step.effect_basis = 'action_heuristic';
+  }
   const checks: JsonObject[] = [];
   const links: JsonObject[] = [];
   const dropped = new Map<string, number>();
@@ -315,20 +389,21 @@ export function derive(log: readonly TraceEvent[], rulesVersion: RulesVersion = 
       api: api.length, values: values.length, takes: sessions.length, by_type: Object.fromEntries(eventTypes) },
     dropped: Object.fromEntries(dropped),
   };
+  if (context) manifest.revisions = context.revisions;
   if (rulesVersion >= 2) manifest.consumers = ['script', 'agent', 'hybrid', 'sop'];
   // Версия создателя HAR закреплена за версией правил экспорта.
   const har = debuggerHar(events, rulesVersion >= 4 ? '0.1.1' : '0.1.0');
-  const verification = excluded ? verifyOutcomes(events, steps, aliases, byId, excluded) : {};
+  const verification = excluded ? verifyOutcomes(events, steps, aliases, byId, excluded, rulesVersion >= 7) : {};
   const files: Record<string, string> = {
     'manifest.json': stableJson(manifest),
-    'recipe.md': recipe(steps, byId, starts),
+    'recipe.md': recipe(steps, byId, starts, rulesVersion),
     'steps.json': stableJson({ steps, tab_links: links, evidence: events }),
     'api.json': stableJson({ requests: api, ...(har ? { har } : {}) }),
     'values.json': stableJson({ values, variables: variations(steps, byId, values) }),
     'verify.json': stableJson({ checks, ...verification }),
     'repair.schema.json': stableJson(repairSchema),
   };
-  exportAudit(files, events);
+  exportAudit(files, events, context?.disclosure);
   const limit = CAPTURE_LIMITS.bundleBytesPer100Steps * Math.max(1, Math.ceil(steps.length / 100));
   const size = Object.values(files).reduce((sum, file) => sum + byteSize(file), 0);
   if (rulesVersion < 5) {
@@ -341,22 +416,22 @@ export function derive(log: readonly TraceEvent[], rulesVersion: RulesVersion = 
   return Object.freeze({ files: Object.freeze(files), manifest, archive });
 }
 
-export function deriveDownload(log: readonly TraceEvent[]): {
+export function deriveDownload(log: readonly TraceEvent[], context?: DownloadContext): {
   files: Readonly<Record<string, string>>; archive: Uint8Array<ArrayBuffer>; format: 'bundle' | 'journal';
 } {
   try {
-    const { files, archive } = derive(log);
+    const { files, archive } = derive(log, RULES_VERSION, context);
     return { files, archive: archive ?? zipFiles(files), format: 'bundle' };
   } catch (error) {
-    if (!(error instanceof BundleBudgetError)) throw error;
+    if (!(error instanceof BundleBudgetError) && !(error instanceof ZipSizeError)) throw error;
   }
   const events = ordered(log);
   const files: Record<string, string> = {
     'journal.manifest.json': stableJson({ format: 'tracepack-journal', schema: 1, rules_version: RULES_VERSION,
-      reason: 'bundle_budget', events: events.length }),
+      reason: 'bundle_budget', events: events.length, ...(context ? { revisions: context.revisions } : {}) }),
     'events.ndjson': events.map((event) => stableJson(event)).join('\n') + '\n',
     'README.md': '# Журнал Tracepack\n\nОбычный бандл превысил бюджет. В `events.ndjson` сохранены события выбранных попыток в порядке журнала.\n',
   };
-  exportAudit(files, events);
+  exportAudit(files, events, context?.disclosure);
   return { files, archive: zipFiles(files, true), format: 'journal' };
 }

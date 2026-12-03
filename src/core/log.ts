@@ -20,12 +20,16 @@ export interface AppendReceipt {
 export interface ReadSessionOptions {
   readonly afterSeq?: number;
   readonly limit?: number;
+  /** Бюджет UTF-8 на страницу. Одно более крупное событие возвращается отдельно. */
+  readonly maxBytes?: number;
+  readonly type?: string;
 }
 
 export interface EventLog {
   append(items: readonly AppendItem[], options?: { checkpoint: JsonObject | null }): Promise<readonly AppendReceipt[]>;
   readSession(session: string, options?: ReadSessionOptions): Promise<readonly TraceEvent[]>;
   get(id: string): Promise<TraceEvent | null>;
+  getMany(ids: readonly string[]): Promise<readonly (TraceEvent | null)[]>;
   recent(session: string, limit: number, type?: string): Promise<readonly TraceEvent[]>;
   sessions(limit?: number): Promise<readonly TraceEvent[]>;
   checkpoint(): Promise<JsonObject | null>;
@@ -170,14 +174,28 @@ export function createEventLog(db: IDBDatabase, staged: StagedVault): EventLog {
         const events = tx.objectStore(STORES.events);
         const vault = tx.objectStore(STORES.vault);
         const settings = tx.objectStore(STORES.settings);
-        const encrypted = await requestResult(settings.get(ENCRYPTION_SETTING)) === true;
+        const ids = [...new Set(snapshot.map(({ event }) => event.id))];
+        const [encrypted, entries] = await Promise.all([
+          requestResult(settings.get(ENCRYPTION_SETTING)).then((value) => value === true),
+          Promise.all(ids.map((id) => requestResult(events.get(id)) as Promise<TraceEvent | undefined>)),
+        ]);
+        const known = new Map(ids.map((id, index) => [id, entries[index]]));
         const sequences = new Map<string, number>();
         const purgedSessions = new Map<string, boolean>();
         const purgedLosses = new Map<string, { count: number; position: EventPosition }>();
         const result: AppendReceipt[] = [];
+        const recordPurgeLoss = (session: string): void => {
+          const loss = purgedLosses.get(session);
+          if (!loss) return;
+          const marker = makeDroppedEvent(loss.position, { count: loss.count, kind: 'vault.raw.purged.late' });
+          const seq = nextSeq(sequences.get(session)!);
+          events.add({ ...marker, seq });
+          sequences.set(session, seq);
+          purgedLosses.delete(session);
+        };
 
         for (const { event, values } of snapshot) {
-          const existing = await requestResult(events.get(event.id)) as TraceEvent | undefined;
+          const existing = known.get(event.id);
           if (existing) {
             const { seq, ...stored } = existing;
             if (!sameJson(stored, event)) throw new Error('Один ID соответствует разным событиям.');
@@ -185,6 +203,8 @@ export function createEventLog(db: IDBDatabase, staged: StagedVault): EventLog {
             continue;
           }
 
+          // Граница восстановленного экспорта включает потери этого батча.
+          if (event.type === 'session.recovered') recordPurgeLoss(event.session);
           const rawRows = collectVaultRows(event, values, staged);
           let purged = purgedSessions.get(event.session);
           if (rawRows.length && purged === undefined) {
@@ -194,7 +214,7 @@ export function createEventLog(db: IDBDatabase, staged: StagedVault): EventLog {
               ? state : await hasLegacyRawPurgeMarker(events, event.session);
             if (state !== true && state !== false) {
               // Старые версии сохраняли только dropped marker, без отдельного tombstone.
-              await requestResult(settings.put(isPurged, settingKey));
+              settings.put(isPurged, settingKey);
             }
             purged = isPurged;
             purgedSessions.set(event.session, isPurged);
@@ -208,23 +228,20 @@ export function createEventLog(db: IDBDatabase, staged: StagedVault): EventLog {
               if (encrypted && row.payload.mode === 'plain') {
                 throw new Error('Режим vault изменился. Подготовьте значения батча заново.');
               }
-              await requestResult(vault.add(row));
+              vault.add(row);
             }
           }
           const previous = sequences.get(event.session) ?? await latestSeq(events, event.session);
           const seq = nextSeq(previous);
-          await requestResult(events.add({ ...event, seq }));
+          const stored = { ...event, seq };
+          events.add(stored);
+          known.set(event.id, stored);
           sequences.set(event.session, seq);
           result.push({ id: event.id, seq, duplicate: false });
         }
-        for (const [session, loss] of purgedLosses) {
-          const previous = sequences.get(session) ?? await latestSeq(events, session);
-          const marker = makeDroppedEvent(loss.position, { count: loss.count, kind: 'vault.raw.purged.late' });
-          const seq = nextSeq(previous);
-          await requestResult(events.add({ ...marker, seq }));
-          sequences.set(session, seq);
-        }
-        if (checkpoint !== undefined) await requestResult(settings.put(checkpoint, CHECKPOINT));
+        for (const session of purgedLosses.keys()) recordPurgeLoss(session);
+        if (checkpoint !== undefined) settings.put(checkpoint, CHECKPOINT);
+        // Записи ставятся в очередь без отдельных round trip. ACK ждёт завершения всей транзакции.
         return result;
       });
 
@@ -236,16 +253,36 @@ export function createEventLog(db: IDBDatabase, staged: StagedVault): EventLog {
 
     async readSession(session, options = {}) {
       assertSession(session);
-      const { afterSeq = -1, limit = DEFAULT_PAGE_SIZE } = options;
+      const { afterSeq = -1, limit = DEFAULT_PAGE_SIZE, type, maxBytes } = options;
       if (!Number.isSafeInteger(afterSeq) || afterSeq < -1 || !Number.isSafeInteger(limit)
-        || limit < 1 || limit > MAX_PAGE_SIZE) {
+        || limit < 1 || limit > MAX_PAGE_SIZE || (maxBytes !== undefined && (!Number.isSafeInteger(maxBytes) || maxBytes < 1))) {
         throw new RangeError('Некорректная страница журнала.');
       }
       if (afterSeq === LAST_SEQ) return [];
-      return transaction(db, [STORES.events], 'readonly', async (tx) =>
-        await requestResult(tx.objectStore(STORES.events).index(INDEXES.bySessionSeq)
-          .getAll(sessionRange(session, afterSeq), limit)) as TraceEvent[],
-      );
+      return transaction(db, [STORES.events], 'readonly', async (tx) => {
+        const events = tx.objectStore(STORES.events);
+        const index = events.index(type === undefined ? INDEXES.bySessionSeq : INDEXES.bySessionTypeSeq);
+        const range = type === undefined ? sessionRange(session, afterSeq)
+          : IDBKeyRange.bound([session, type, afterSeq], [session, type, LAST_SEQ], true);
+        if (maxBytes === undefined) return await requestResult(index.getAll(range, limit)) as TraceEvent[];
+        const encoder = new TextEncoder();
+        return new Promise<TraceEvent[]>((resolve, reject) => {
+          const page: TraceEvent[] = [];
+          let bytes = 0;
+          const request = index.openCursor(range);
+          request.addEventListener('error', () => reject(request.error), { once: true });
+          request.addEventListener('success', () => {
+            const cursor = request.result;
+            if (!cursor) return resolve(page);
+            const event = cursor.value as TraceEvent;
+            bytes += encoder.encode(JSON.stringify(event)).length;
+            if (page.length && bytes > maxBytes) return resolve(page);
+            page.push(event);
+            if (page.length === limit || bytes >= maxBytes) resolve(page);
+            else cursor.continue();
+          });
+        });
+      });
     },
 
     async get(id) {
@@ -254,13 +291,26 @@ export function createEventLog(db: IDBDatabase, staged: StagedVault): EventLog {
       );
     },
 
-    async recent(session, limit, type) {
-      assertSession(session);
+    async getMany(ids) {
+      if (!ids.length) return [];
       return transaction(db, [STORES.events], 'readonly', async (tx) => {
         const events = tx.objectStore(STORES.events);
-        return type === undefined
-          ? newest(events.index(INDEXES.bySessionSeq), sessionRange(session), limit)
-          : newest(events.index(INDEXES.bySessionTypeSeq), IDBKeyRange.bound([session, type, 0], [session, type, LAST_SEQ]), limit);
+        return Promise.all(ids.map(async (id) => (await requestResult(events.get(id)) as TraceEvent | undefined) ?? null));
+      });
+    },
+
+    async recent(session, limit, type) {
+      assertSession(session);
+      if (!Number.isInteger(limit) || limit < 1 || limit > MAX_PAGE_SIZE) throw new RangeError('Некорректный предел чтения.');
+      return transaction(db, [STORES.events], 'readonly', async (tx) => {
+        const events = tx.objectStore(STORES.events);
+        if (type !== undefined) {
+          return newest(events.index(INDEXES.bySessionTypeSeq), IDBKeyRange.bound([session, type, 0], [session, type, LAST_SEQ]), limit);
+        }
+        const last = await latestSeq(events, session);
+        const index = events.index(INDEXES.bySessionSeq);
+        const page = await requestResult(index.getAll(sessionRange(session, Math.max(-1, last - limit)), limit)) as TraceEvent[];
+        return page.length < limit && last >= limit ? newest(index, sessionRange(session), limit) : page.reverse();
       });
     },
 

@@ -1,0 +1,218 @@
+import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { isAbsolute, relative } from 'node:path';
+import { expect, test } from '@playwright/test';
+import type { Page, TestInfo } from '@playwright/test';
+import { loadTracepack } from '../fixtures/browser/extension.js';
+import { readZip } from '../fixtures/zip.js';
+import type { EventDraft, JsonObject, TraceEvent } from '../../src/schema/events.js';
+import type { ExportSnapshot } from '../../src/export/revisions.js';
+
+async function seed(page: Page, targetBytes: number, process?: string) {
+  return page.evaluate(async ({ targetBytes, previous }) => {
+    const { openTracepackCore, uuidv7 } = await import(chrome.runtime.getURL('core.js')) as typeof import('../../src/core/index.js');
+    const core = await openTracepackCore();
+    const session = uuidv7();
+    const process = previous ?? uuidv7();
+    const ids: string[] = [];
+    let bytes = 0;
+    const draft = (type: string, data: JsonObject): EventDraft => {
+      const event = { v: 1, id: uuidv7(), ts: Date.now(), session, process, take: previous ? 2 : 1,
+        tab: 1, window: 1, frame: 'f0', nav: uuidv7(), surface: 'browser', type, data, dropped: null };
+      ids.push(event.id);
+      bytes += new TextEncoder().encode(JSON.stringify({ ...event, seq: ids.length })).length;
+      return event;
+    };
+    try {
+      await core.log.append([{ event: draft('session.start', { goal: 'Объём тестовой записи' }) }]);
+      const prepared = await core.vault.prepareValue({ id: uuidv7(), raw: 'synthetic@example.invalid', origin: { kind: 'typed' } });
+      await core.log.append([{ event: draft('fixture.value', { value: prepared.value }), values: [prepared] }]);
+      if (targetBytes) await core.log.append([{ event: draft('fixture.note', { text: 'Уведомление для legacy-report@example.invalid получено.' }) }]);
+      const input = { text: 'Readable local fixture text / '.repeat(250), cookie: 'private-test-cookie' };
+      while (bytes < targetBytes) {
+        const batch = [];
+        while (bytes < targetBytes && batch.length < 64) batch.push({ event: draft('fixture.note', input) });
+        await core.log.append(batch);
+      }
+      const recorded = ids.length;
+      await core.log.append([{ event: draft('session.stop', {
+        sealed: true, incomplete: true, recorded, reason: 'budget', stop_detail: { kind: 'budget.queue', count: 1 },
+      }) }]);
+      return { session, process, bytes, ids, through: ids.length, ref: prepared.value.raw_ref! };
+    } finally { core.close(); }
+  }, { targetBytes, previous: process ?? null });
+}
+
+async function downloads(page: Page) {
+  return page.evaluate(async () => (await chrome.downloads.search({})).map(({ id, state, filename, url }) => ({
+    id, state, filename, local: url.startsWith('data:application/zip'),
+  })).sort((a, b) => a.id - b.id));
+}
+
+async function clickArchive(page: Page, info: TestInfo, button = '#export') {
+  const before = (await downloads(page)).at(-1)?.id ?? -1;
+  await page.locator(button).click();
+  await expect(page.locator('#message')).toHaveText(/байт/, { timeout: 60_000 });
+  const current = async () => (await downloads(page)).filter(({ id }) => id > before);
+  await expect.poll(async () => { const items = await current(); return items.length > 0 && items.every((x) => x.state === 'complete'); })
+    .toBe(true);
+  return Promise.all((await current()).map(async ({ filename, local }) => {
+    const path = relative(info.outputPath('downloads'), filename);
+    if (!local || !path || path.startsWith('..') || isAbsolute(path)) throw new Error('Загрузка оказалась вне тестового профиля.');
+    return readFile(filename);
+  }));
+}
+
+test('popup закрепляет версию, показывает позднее восстановление, сравнивает попытки и обновляет vault', async ({}, info) => {
+  test.setTimeout(120_000);
+  const extension = await loadTracepack(info);
+  const popup = extension.page;
+  try {
+    const first = await seed(popup, 0);
+    await popup.goto(new URL('popup.html', popup.url()).href);
+    await expect(popup.locator('#revision')).toHaveValue(String(first.through));
+    await expect(popup.locator('#revision option:checked')).toContainText('неполная запись');
+    await expect(popup.locator('#stop-detail')).toContainText('До остановки сохранено событий · 2');
+    await expect(popup.locator('#runtime')).toContainText('правила 7');
+    const [initial] = await clickArchive(popup, info);
+    const head = await popup.evaluate(async ({ session, process }) => {
+      const { openTracepackCore, uuidv7 } = await import(chrome.runtime.getURL('core.js')) as typeof import('../../src/core/index.js');
+      const core = await openTracepackCore();
+      const common = { v: 1, ts: Date.now(), session, process, take: 1, tab: 1, window: 1,
+        frame: 'f0', nav: uuidv7(), surface: 'browser', dropped: null };
+      const action = { ...common, id: uuidv7(), type: 'fixture.late', data: {} };
+      const marker = { ...common, id: uuidv7(), type: 'session.recovered', data: { incomplete: true } };
+      try { return (await core.log.append([{ event: action }, { event: marker }]))[1]!.seq; } finally { core.close(); }
+    }, { session: first.session, process: first.process });
+    await expect(popup.locator('#revision-note')).toContainText('новая версия до seq ' + head);
+    await expect(popup.locator('#revision')).toHaveValue(String(first.through));
+    expect((await clickArchive(popup, info))[0]!.equals(initial!)).toBe(true);
+    await popup.locator('#revision').selectOption(String(head));
+    const [recovered] = await clickArchive(popup, info);
+    const archive = readZip(recovered!);
+    expect(JSON.parse(archive.get('manifest.json')!.toString()).revisions[0]).toMatchObject({ through: head, incomplete: true });
+    expect(archive.get('steps.json')!.toString()).toContain('fixture.late');
+    await popup.locator('#revision').selectOption(String(first.through));
+    const second = await seed(popup, 0, first.process);
+    await expect(popup.locator('#compare option')).toHaveCount(2);
+    await popup.locator('#compare').selectOption(second.session);
+    const paired = readZip((await clickArchive(popup, info))[0]!);
+    expect(JSON.parse(paired.get('manifest.json')!.toString()).revisions.map((x: ExportSnapshot) => [x.session, x.through]))
+      .toEqual([[first.session, first.through], [second.session, second.through]]);
+    await popup.locator('#private summary').click();
+    await expect(popup.locator('#reference option')).toHaveCount(2);
+    await popup.locator('#reference').selectOption(first.ref);
+    popup.once('dialog', (dialog) => dialog.accept());
+    const [revealedBytes] = await clickArchive(popup, info, '#reveal');
+    const disclosed = readZip(revealedBytes!);
+    expect(disclosed.get('disclosure.json')!.toString()).toContain('synthetic@example.invalid');
+    expect(disclosed.get('export.log')!.toString()).toContain('export.reveal');
+    popup.once('dialog', (dialog) => dialog.accept());
+    expect((await clickArchive(popup, info, '#reveal'))[0]!.equals(revealedBytes!)).toBe(true);
+    const disclosures = (await extension.control<TraceEvent[]>('inspect', { session: first.session })).filter((event) => event.type === 'export.reveal');
+    expect(disclosures).toHaveLength(2);
+    expect(disclosures[1]!.data.original_receipt).toBe(disclosures[0]!.id);
+    popup.once('dialog', (dialog) => dialog.accept());
+    await popup.locator('#purge').click();
+    await expect(popup.locator('#reference option')).toHaveCount(1);
+    await expect(popup.locator('#reveal')).toBeDisabled();
+    await popup.reload();
+    await popup.locator('#session').selectOption(first.session);
+    await popup.locator('#private summary').click();
+    await expect(popup.locator('#reference option')).toHaveText('Нет доступных значений');
+    expect(await extension.control('references', { session: second.session })).toMatchObject([{ ref: second.ref }]);
+    await popup.locator('#session').selectOption(second.session);
+    await expect(popup.locator('#reference option')).toHaveCount(2);
+    await extension.control('purge', { session: second.session });
+    await expect(popup.locator('#reference option')).toHaveCount(1);
+    await expect(popup.locator('#reference option')).toHaveText('Нет доступных значений');
+  } finally { await extension.context.close(); }
+});
+
+test('popup требует перезагрузить несовпадающий и прежний воркер без диагностики', async ({}, info) => {
+  test.setTimeout(75_000);
+  const extension = await loadTracepack(info);
+  try {
+    for (const previous of ['offline', null, { version: '0.1.1', rules: 4 }]) {
+      const popup = await extension.context.newPage();
+      await popup.addInitScript((oldRuntime) => {
+        if (location.protocol !== 'chrome-extension:') return;
+        const send = chrome.runtime.sendMessage.bind(chrome.runtime);
+        Object.defineProperty(chrome.runtime, 'sendMessage', { value: async (message: { op: string }) => {
+          if (message.op === 'status' && oldRuntime === 'offline') return undefined;
+          const reply = await send(message);
+          if (message.op === 'status') reply.value.runtime = oldRuntime;
+          return reply;
+        } });
+      }, previous);
+      await popup.goto(new URL('popup.html', extension.page.url()).href);
+      const details = popup.locator('#runtime');
+      await expect(details).toContainText('Перезагрузите Tracepack');
+      await expect(details).toContainText(previous && previous !== 'offline' ? 'воркер 0.1.1 · правила 4' : 'версия воркера и правил неизвестна');
+      await expect(details).toContainText('Ожидаемые правила 7');
+      await popup.close();
+    }
+  } finally { await extension.context.close(); }
+});
+
+test('две попытки суммарно больше 5 МБ сохраняют обычный сравнительный ZIP', async ({}, info) => {
+  test.setTimeout(120_000);
+  const extension = await loadTracepack(info);
+  const popup = extension.page;
+  try {
+    const first = await seed(popup, 2_800_000);
+    const second = await seed(popup, 2_800_000, first.process);
+    await popup.goto(new URL('popup.html', popup.url()).href);
+    await popup.locator('#session').selectOption(first.session);
+    await popup.locator('#compare').selectOption(second.session);
+    const files = await clickArchive(popup, info);
+    expect(files).toHaveLength(1);
+    const archive = readZip(files[0]!);
+    const evidence = JSON.parse(archive.get('steps.json')!.toString()).evidence as TraceEvent[];
+    expect(evidence.map(({ id }) => id)).toEqual([...first.ids, ...second.ids]);
+    expect(evidence.some((event) => JSON.stringify(event).includes('legacy-report@example.invalid'))).toBe(false);
+  } finally { await extension.context.close(); }
+});
+
+for (const mb of [5, 10, 16]) {
+  test('popup выгружает все события и идентичную опись попытки около ' + mb + ' МБ', async ({}, info) => {
+    test.setTimeout(150_000);
+    const extension = await loadTracepack(info);
+    const popup = extension.page;
+    try {
+      const attempt = await seed(popup, mb * 1_000_000 + 32_000);
+      const outgoing: string[] = [];
+      extension.context.on('request', (request) => { if (/^https?:/i.test(request.url())) outgoing.push(new URL(request.url()).origin); });
+      await popup.goto(new URL('popup.html', popup.url()).href);
+      const files = await clickArchive(popup, info);
+      await expect(popup.locator('#message')).toContainText('опись и архивы');
+      const again = await clickArchive(popup, info);
+      const digest = (file: Buffer) => createHash('sha256').update(file).digest('hex');
+      expect(again.map(digest)).toEqual(files.map(digest));
+      const manifestFile = readZip(files.at(-1)!).get('parts.manifest.json')!;
+      const manifest = JSON.parse(manifestFile.toString()) as {
+        events: number; revisions: ExportSnapshot[]; parts: { entry: string; from: number; through: number; sha256: string }[];
+      };
+      expect(manifest.revisions).toMatchObject([{ through: attempt.through, incomplete: true }]);
+      expect(manifest.events).toBe(attempt.ids.length);
+      expect(manifest.parts).toHaveLength(files.length - 1);
+      const ids: string[] = [];
+      for (const [index, part] of manifest.parts.entries()) {
+        const buffer = files[index]!;
+        expect(digest(buffer)).toBe(part.sha256);
+        const journal = readZip(buffer).get(part.entry)!.toString();
+        expect(journal).not.toContain('private-test-cookie');
+        expect(journal).not.toContain('synthetic@example.invalid');
+        expect(journal).not.toContain('legacy-report@example.invalid');
+        const events = journal.trimEnd().split('\n').map((line) => JSON.parse(line) as TraceEvent);
+        expect([events[0]!.seq, events.at(-1)!.seq]).toEqual([part.from, part.through]);
+        ids.push(...events.map(({ id }) => id));
+      }
+      expect(ids).toEqual(attempt.ids);
+      expect(outgoing).toEqual([]);
+      await info.attach('parts.json', { contentType: 'application/json', body: JSON.stringify({
+        bytes: attempt.bytes, events: ids.length, parts: manifest.parts.length, manifestSha256: digest(manifestFile),
+      }) });
+    } finally { await extension.context.close(); }
+  });
+}
