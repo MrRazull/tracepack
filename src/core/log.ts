@@ -1,6 +1,6 @@
-import { isEventDraft, isJsonValue, isValueRef } from '../schema/events.js';
+import { isEventDraft, isJsonValue, isUuidV7, isValueRef } from '../schema/events.js';
 import type { DroppedSummary, EventDraft, JsonObject, JsonValue, TraceEvent } from '../schema/events.js';
-import { ENCRYPTION_SETTING, INDEXES, RAW_PURGED_SESSION_PREFIX, requestResult, STORES, transaction } from './db.js';
+import { ENCRYPTION_SETTING, INDEXES, indexStart, RAW_PURGED_SESSION_PREFIX, requestResult, STORES, transaction } from './db.js';
 import { uuidv7 } from './ids.js';
 import type { PreparedValue, StagedVault, VaultRecord } from './vault.js';
 
@@ -25,6 +25,10 @@ export interface ReadSessionOptions {
   readonly type?: string;
 }
 
+export interface HistoryCursor { ts: number; id: string; }
+export interface HistoryPage { sessions: TraceEvent[]; nextCursor: HistoryCursor | null; }
+export interface HistoryOptions { cursor?: HistoryCursor | null; limit?: number; process?: string; query?: string; }
+
 export interface EventLog {
   append(items: readonly AppendItem[], options?: { checkpoint: JsonObject | null }): Promise<readonly AppendReceipt[]>;
   readSession(session: string, options?: ReadSessionOptions): Promise<readonly TraceEvent[]>;
@@ -32,6 +36,9 @@ export interface EventLog {
   getMany(ids: readonly string[]): Promise<readonly (TraceEvent | null)[]>;
   recent(session: string, limit: number, type?: string): Promise<readonly TraceEvent[]>;
   sessions(limit?: number): Promise<readonly TraceEvent[]>;
+  history(options?: HistoryOptions): Promise<HistoryPage>;
+  statusSettings(): Promise<{ historyVersion: string; encryption: boolean }>;
+  lastTake(process: string): Promise<number | null>;
   checkpoint(): Promise<JsonObject | null>;
 }
 
@@ -39,6 +46,7 @@ const LAST_SEQ = Number.MAX_SAFE_INTEGER;
 const DEFAULT_PAGE_SIZE = 256;
 const MAX_PAGE_SIZE = 1000;
 const CHECKPOINT = 'capture.checkpoint';
+const HISTORY_VERSION = 'capture.historyVersion';
 
 function isJsonObject(value: unknown): value is JsonObject {
   return typeof value === 'object' && value !== null && !Array.isArray(value) && isJsonValue(value);
@@ -142,19 +150,66 @@ function hasLegacyRawPurgeMarker(events: IDBObjectStore, session: string): Promi
   });
 }
 
-function newest(index: IDBIndex, range: IDBKeyRange, limit: number): Promise<TraceEvent[]> {
+function newest<T = TraceEvent>(index: IDBIndex, range: IDBKeyRange, limit: number): Promise<T[]> {
   if (!Number.isInteger(limit) || limit < 1 || limit > MAX_PAGE_SIZE) throw new RangeError('Некорректный предел чтения.');
+  // В Chromium 141+ для страницы в обратном порядке хватает одного запроса.
+  // В более ранних версиях getAll игнорирует направление, поэтому там нужен курсор.
+  const batch = index as IDBIndex & {
+    getAllRecords?(options: { query: IDBKeyRange; count: number; direction: 'prev' }): IDBRequest<{ value: T }[]>;
+  };
+  if (batch.getAllRecords) {
+    return requestResult(batch.getAllRecords({ query: range, count: limit, direction: 'prev' }))
+      .then((rows) => rows.map(({ value }) => value));
+  }
   return new Promise((resolve, reject) => {
-    const result: TraceEvent[] = [];
+    const result: T[] = [];
     const request = index.openCursor(range, 'prev');
     request.addEventListener('error', () => reject(request.error), { once: true });
     request.addEventListener('success', () => {
       const cursor = request.result;
-      if (cursor) result.push(cursor.value as TraceEvent);
+      if (cursor) result.push(cursor.value as T);
       if (!cursor || result.length === limit) resolve(result);
       else cursor.continue();
     });
   });
+}
+
+function normalizeGoal(value: string): string {
+  return value.trim().toLowerCase().replaceAll('ё', 'е');
+}
+
+async function historyPage(tx: IDBTransaction, { cursor, limit = 50, process, query = '' }: HistoryOptions): Promise<HistoryPage> {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100
+    || typeof query !== 'string' || query.length > 180
+    || (process !== undefined && !isUuidV7(process))
+    || (cursor != null && (!Number.isSafeInteger(cursor.ts) || cursor.ts < 0 || !isUuidV7(cursor.id)))) {
+    throw new RangeError('Некорректная страница истории.');
+  }
+  const events = tx.objectStore(STORES.events);
+  const stops = events.index(INDEXES.bySessionTypeSeq);
+  const prefix = process ?? 'session.start';
+  const search = normalizeGoal(query);
+  const sessions: TraceEvent[] = [];
+  // Запрашиваем ещё одну завершённую попытку, чтобы не предлагать пустую следующую страницу.
+  while (sessions.length <= limit) {
+    const range = IDBKeyRange.bound([prefix], cursor ? [prefix, cursor.ts, cursor.id] : [prefix, []], false, true);
+    const size = search ? 100 : limit + 1 - sessions.length;
+    const starts = process === undefined
+      ? await newest(events.index(INDEXES.byTypeTime), range, size)
+      : await Promise.all((await newest<{ id: string }>(tx.objectStore(STORES.starts).index(INDEXES.byProcessTime), range, size))
+        .map(({ id }) => requestResult(events.get(id)) as Promise<TraceEvent>));
+    const matching = search ? starts.filter(({ data }) =>
+      typeof data.goal === 'string' && normalizeGoal(data.goal).includes(search)) : starts;
+    const completed = await Promise.all(matching.map(({ session }) =>
+      requestResult(stops.getKey(IDBKeyRange.bound([session, 'session.stop'], [session, 'session.stop', LAST_SEQ])))));
+    sessions.push(...matching.filter((_, i) => completed[i] !== undefined));
+    if (starts.length < size) break;
+    cursor = starts.at(-1)!;
+  }
+  if (sessions.length <= limit) return { sessions, nextCursor: null };
+  sessions.length = limit;
+  const { ts, id } = sessions.at(-1)!;
+  return { sessions, nextCursor: { ts, id } };
 }
 
 export function createEventLog(db: IDBDatabase, staged: StagedVault): EventLog {
@@ -170,7 +225,9 @@ export function createEventLog(db: IDBDatabase, staged: StagedVault): EventLog {
         return { event: structuredClone(event), values: [...values] };
       });
 
-      const receipts = await transaction(db, [STORES.events, STORES.vault, STORES.settings], 'readwrite', async (tx) => {
+      const stores: string[] = [STORES.events, STORES.vault, STORES.settings];
+      if (snapshot.some(({ event }) => event.type === 'session.start')) stores.push(STORES.starts);
+      const receipts = await transaction(db, stores, 'readwrite', async (tx) => {
         const events = tx.objectStore(STORES.events);
         const vault = tx.objectStore(STORES.vault);
         const settings = tx.objectStore(STORES.settings);
@@ -235,6 +292,8 @@ export function createEventLog(db: IDBDatabase, staged: StagedVault): EventLog {
           const seq = nextSeq(previous);
           const stored = { ...event, seq };
           events.add(stored);
+          if (event.type === 'session.start') indexStart(tx.objectStore(STORES.starts), event);
+          if (event.type === 'session.stop' || event.type === 'session.recovered') settings.put(event.id, HISTORY_VERSION);
           known.set(event.id, stored);
           sequences.set(event.session, seq);
           result.push({ id: event.id, seq, duplicate: false });
@@ -321,6 +380,30 @@ export function createEventLog(db: IDBDatabase, staged: StagedVault): EventLog {
       ));
     },
 
+    async history(options = {}) {
+      return transaction(db, [STORES.events, STORES.starts], 'readonly', (tx) => historyPage(tx, options));
+    },
+
+    async statusSettings() {
+      return transaction(db, [STORES.settings], 'readonly', async (tx) => {
+        const settings = tx.objectStore(STORES.settings);
+        const [version, encryption] = await Promise.all([
+          requestResult(settings.get(HISTORY_VERSION)), requestResult(settings.get(ENCRYPTION_SETTING)),
+        ]);
+        return { historyVersion: typeof version === 'string' ? version : '', encryption: encryption === true };
+      });
+    },
+
+    async lastTake(process) {
+      assertSession(process);
+      return transaction(db, [STORES.starts], 'readonly', async (tx) => {
+        const index = tx.objectStore(STORES.starts).index(INDEXES.byProcessTake);
+        const range = IDBKeyRange.bound([process], [process, []]);
+        const last = await requestResult(index.openCursor(range, 'prev'));
+        return last ? (last.value as { take: number }).take : null;
+      });
+    },
+
     async checkpoint() {
       return transaction(db, [STORES.settings], 'readonly', async (tx) => {
         const value = await requestResult(tx.objectStore(STORES.settings).get(CHECKPOINT)) as unknown;
@@ -349,6 +432,7 @@ export async function purgeSessionRaw(db: IDBDatabase, session: string): Promise
     const marker = makeDroppedEvent(last, { count, kind: 'vault.raw.purged' });
     await requestResult(vault.delete(range));
     await requestResult(events.add({ ...marker, seq: nextSeq(last.seq) }));
+    settings.put(marker.id, HISTORY_VERSION);
     return count;
   });
 }

@@ -61,6 +61,56 @@ test('редактирует телефон, email и токен внутри ж
   } finally { await extension.context.close(); await site.close(); }
 });
 
+test('перепроверяет изменившееся поле между событиями и сохраняет порядок уведомлений из разных корней', async ({}, info) => {
+  const site = await startFixtureServer();
+  const extension = await loadTracepack(info);
+  try {
+    const url = site.baseURL + '/changing-form';
+    const page = await extension.context.newPage();
+    await page.route(url, (route) => route.fulfill({ contentType: 'text/html; charset=utf-8',
+      body: '<main><input id="field"><button>Готово</button><div id="a"><span role="alert">Первый</span></div>'
+        + '<div id="b"><div id="host"></div></div></main>' }));
+    await page.goto(url);
+    await page.evaluate(() => {
+      document.getElementById('host')!.attachShadow({ mode: 'open' }).innerHTML = '<div role="status">Второй</div>';
+    });
+    const { session } = await extension.control<{ session: string }>('start', { tabId: await extension.tabId(url) });
+    await page.evaluate(() => {
+      const input = document.querySelector('input')!;
+      function enter(text: string, typeBefore: string, typeAfter: string): void {
+        input.type = typeBefore;
+        input.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, inputType: 'insertText', data: text }));
+        input.value = text;
+        input.type = typeAfter;
+        input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+      }
+      enter('обычное', 'text', 'text');
+      enter('закрытое', 'password', 'text');
+      enter('скрытое', 'text', 'password');
+      input.autocomplete = 'current-password';
+      enter('защищённое', 'text', 'text');
+      input.autocomplete = 'off';
+      input.name = 'email';
+      enter('пример', 'text', 'text');
+      document.querySelector('button')!.click();
+      document.getElementById('b')!.hidden = true;
+      document.getElementById('a')!.hidden = true;
+      document.querySelector('main')!.classList.add('done');
+    });
+    const inspect = () => extension.control<TraceEvent[]>('inspect', { session });
+    await expect.poll(async () => (await inspect()).filter((e) => e.type === 'notification').length).toBe(2);
+    await extension.control('stop');
+    const events = await inspect();
+    const fields = events.filter((event) => event.type === 'input').map((event) => event.data.value);
+    expect(fields).toHaveLength(5);
+    expect(fields[0]).toMatchObject({ class: 'plain', raw_ref: expect.any(String) });
+    for (const field of fields.slice(1, 4)) expect(field).toMatchObject({ class: 'secret', raw_ref: null, len: 0 });
+    expect(fields[4]).toMatchObject({ class: 'pii' });
+    expect(events.filter((event) => event.type === 'notification').map(({ data }) => [data.text, data.visible]))
+      .toEqual([['Второй', false], ['Первый', false]]);
+  } finally { await extension.context.close(); await site.close(); }
+});
+
 test('повторяет результат ползунка на другой ширине и считает исходное число выбранных файлов', async ({}, info) => {
   test.setTimeout(90_000);
   const site = await startFixtureServer();

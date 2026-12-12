@@ -123,11 +123,15 @@ export interface PrivacyTarget {
   readonly context: NonNullable<LocalValue['context']>;
 }
 
-export function privacyTarget(element: Element): PrivacyTarget {
+export function privacyTarget(element: Element, cache?: WeakMap<Element, PrivacyTarget>): PrivacyTarget {
   const input = element.tagName.toLowerCase() === 'input' ? element as HTMLInputElement : null;
-  const name = element.getAttribute('name') ?? element.id ?? undefined;
+  const name = (element.getAttribute('name') ?? element.id) || undefined;
   const inputType = input?.type.toLowerCase();
-  const autocomplete = element.getAttribute('autocomplete')?.toLowerCase() ?? undefined;
+  const autocomplete = element.getAttribute('autocomplete')?.toLowerCase() || undefined;
+  // Сайт может заменить тип или назначение даже между beforeinput и input.
+  const saved = cache?.get(element);
+  if (saved && saved.context.name === name && saved.context.inputType === inputType
+    && saved.context.autocomplete === autocomplete) return saved;
   const password = isPasswordField(name ?? '', inputType, autocomplete);
   const context = {
     surface: 'field' as const,
@@ -135,7 +139,9 @@ export function privacyTarget(element: Element): PrivacyTarget {
     ...(inputType ? { inputType } : {}),
     ...(autocomplete ? { autocomplete } : {}),
   };
-  return { password, context };
+  const result = { password, context };
+  if (cache && context.name === name && !password && (autocomplete?.length ?? 0) <= 96) cache.set(element, result);
+  return result;
 }
 
 export function eventElement(event: Event): Element | null {

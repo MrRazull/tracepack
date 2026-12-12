@@ -1,4 +1,4 @@
-import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
+import { IDBDatabase, IDBFactory, IDBKeyRange } from 'fake-indexeddb';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { makeDroppedEvent, openTracepackCore, uuidv7 } from '../src/core/index.js';
 import type { RawValueInput, TracepackCore } from '../src/core/index.js';
@@ -47,7 +47,22 @@ describe('Журнал и vault', () => {
 
   afterEach(() => {
     for (const connection of connections) connection.close();
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it('переиспользует ключи и определяет происхождение за одну подготовку зашифрованного значения', async () => {
+    const { vault, log } = await open();
+    await vault.setEncryption(true);
+    const first = await vault.prepareValue(input('повтор'));
+    const tx = vi.spyOn(IDBDatabase.prototype, 'transaction');
+    const resolve = vi.fn((hash: string) => hash === first.value.hash ? { kind: 'url' as const } : null);
+    const prepared = await vault.prepareValue(input('повтор'), resolve);
+    expect(resolve).toHaveBeenCalledExactlyOnceWith(first.value.hash);
+    expect(tx).toHaveBeenCalledTimes(1);
+    expect(prepared.value.origin.kind).toBe('url');
+    await log.append([{ event: draft({ value: prepared.value }), values: [prepared] }]);
+    expect(await vault.readRaw(prepared.value.raw_ref!)).toBe('повтор');
   });
 
   it('запрещает IndexedDB в контексте страницы ещё до вызова open', async () => {

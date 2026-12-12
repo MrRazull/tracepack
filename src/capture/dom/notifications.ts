@@ -407,22 +407,19 @@ export function startNotificationCapture(document: Document, options: DomCapture
     return null;
   }
 
-  function isComposedDescendant(element: Element, ancestor: Element): boolean {
-    let current: Element | null = element;
-    let depth = 0;
-    while (current && depth < MAX_SCAN_DEPTH) {
-      if (current === ancestor) return true;
-      current = parentElementAcrossShadow(current);
-      depth += 1;
-    }
-    return false;
-  }
-
-  function addRegionsInside(node: Element, affected: Set<Element>): void {
-    if (node.childElementCount === 0 && !node.shadowRoot) return;
+  function addRegionsInside(targets: Map<Element, Element[]>, affected: Set<Element>): void {
+    if (!targets.size) return;
+    // Один подъём от каждого региона через границы shadow DOM. Порядок событий
+    // остаётся прежним: сначала по мутациям предков, затем по порядку регионов.
     for (const region of regionSnapshots.keys()) {
-      if (isComposedDescendant(region, node)) affected.add(region);
+      if (affected.has(region)) continue;
+      let current: Element | null = region;
+      for (let depth = 0; current && depth < MAX_SCAN_DEPTH; depth += 1) {
+        targets.get(current)?.push(region);
+        current = parentElementAcrossShadow(current);
+      }
     }
+    for (const regions of targets.values()) for (const region of regions) affected.add(region);
   }
 
   function queuePendingSubtree(node: Node): void {
@@ -451,7 +448,7 @@ export function startNotificationCapture(document: Document, options: DomCapture
     const now = Date.now();
     const introduced = new Set<Element>();
     const affected = new Set<Element>();
-    const visibilityTargets = new Set<Element>();
+    const visibilityTargets = new Map<Element, Element[]>();
     const budget: ScanBudget = { left: MAX_NODES_PER_DRAIN };
     const step = relevantStep(now);
     const recordLimit = Math.min(records.length, MAX_RECORDS_PER_DRAIN);
@@ -466,8 +463,9 @@ export function startNotificationCapture(document: Document, options: DomCapture
       if (ancestor) affected.add(ancestor);
       if (record.type === 'attributes' && record.target instanceof Element) {
         if (notificationKind(record.target) || regionSnapshots.has(record.target)) affected.add(record.target);
-        if (['aria-hidden', 'hidden', 'style', 'class'].includes(record.attributeName ?? '')) {
-          visibilityTargets.add(record.target);
+        if (['aria-hidden', 'hidden', 'style', 'class'].includes(record.attributeName ?? '')
+          && (record.target.childElementCount > 0 || record.target.shadowRoot) && !visibilityTargets.has(record.target)) {
+          visibilityTargets.set(record.target, []);
         }
       }
       if (record.type === 'childList') {
@@ -493,7 +491,7 @@ export function startNotificationCapture(document: Document, options: DomCapture
         }
       }
     }
-    for (const target of visibilityTargets) addRegionsInside(target, affected);
+    addRegionsInside(visibilityTargets, affected);
     for (const element of introduced) affected.add(element);
     for (const element of affected) {
       const isIntroduced = introduced.has(element);
@@ -516,7 +514,7 @@ export function startNotificationCapture(document: Document, options: DomCapture
   }
 
   const drainQueuedRecords = (reportTiming = false): boolean => {
-    const started = monotonicNow();
+    const started = reportTiming ? monotonicNow() : 0;
     let didWork = false;
     for (const observer of observers.values()) {
       const records = observer.takeRecords();
@@ -583,9 +581,9 @@ export function startNotificationCapture(document: Document, options: DomCapture
       if (!active) return;
       drainQueuedRecords();
       if (baselineRefreshPending) refreshTrackedRegions();
-      scanPendingSubtrees();
-      discoverLateRoots();
-      flushDropped();
+      if (pendingSubtrees.length) scanPendingSubtrees();
+      if (waitingHosts.size) discoverLateRoots();
+      if (pendingDrops.size) flushDropped();
     },
     setStep(id) {
       if (active) currentStep = { id, at: Date.now() };

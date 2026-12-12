@@ -1,5 +1,23 @@
 import type { OptionalCapture, ValueContext } from '../core/index.js';
-import type { DroppedSummary, EventOrigin, JsonObject } from '../schema/events.js';
+import type { Recording } from '../extension/recording.js';
+import type { ExportSnapshot } from '../export/revisions.js';
+import type { DroppedSummary, EventOrigin, JsonObject, TraceEvent } from '../schema/events.js';
+
+export type { HistoryCursor, HistoryOptions, HistoryPage } from '../core/log.js';
+
+export interface LiveStatus {
+  state: Recording | null;
+  effects: TraceEvent[];
+  encryption: boolean;
+  runtime: { version: string; rules: number };
+  historyVersion: string;
+  eligibleTabs: number | null;
+}
+
+export interface HistorySnapshot extends ExportSnapshot {
+  rawAvailable?: boolean;
+  issues?: string[];
+}
 
 export const CAPTURE_CHANNEL = 'tracepack.capture';
 export const CONTROL_CHANNEL = 'tracepack.control';

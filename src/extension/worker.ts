@@ -1,5 +1,5 @@
 import { BUDGET_SIGNAL_PREFIX, CAPTURE_CHANNEL, CONTROL_CHANNEL } from '../capture/protocol.js';
-import type { BatchMessage, BudgetSignal, CaptureConfig, ControlMessage, LocalRecord, SourceDeparture } from '../capture/protocol.js';
+import type { BatchMessage, BudgetSignal, CaptureConfig, ControlMessage, HistoryOptions, LiveStatus, LocalRecord, SourceDeparture } from '../capture/protocol.js';
 import { allowsCapture, safeText, safeUrl } from '../capture/privacy.js';
 import { uuidv7 } from '../core/ids.js';
 import { isUuidV7, networkTransportEffect } from '../schema/events.js';
@@ -8,6 +8,7 @@ import { RULES_VERSION } from '../derive/bundle.js';
 import packageInfo from '../../package.json' with { type: 'json' };
 import { DebuggerCapture } from './debugger.js';
 import { discloseOptions, downloadBundle, exportRevisions, exportSnapshots, readEntries, screenshot } from './files.js';
+import { selectedSnapshots } from './history.js';
 import { ingest, isBatch, isBudgetSignal, isDeparture } from './ingest.js';
 import { activePeriod } from './periods.js';
 import { badge, core, current, draft, save, serial } from './recording.js';
@@ -85,11 +86,17 @@ async function beforeDeadline<T>(task: Promise<T>, deadline: number): Promise<T 
   finally { clearTimeout(timer); }
 }
 
-async function refresh(inject = false): Promise<number> {
+interface Coverage { connectedSources: number; unavailableSources: number; }
+
+function eligible(tab: chrome.tabs.Tab): boolean {
+  return Boolean(tab.id && allowsCapture(tab.url ?? ''));
+}
+
+async function refresh(inject = false): Promise<Coverage | null> {
   const deadline = performance.now() + SOURCE_WAIT_MS;
   const tabs = await beforeDeadline(chrome.tabs.query({}), deadline).catch(() => undefined);
-  if (!tabs) return 1;
-  const candidates = tabs.filter((tab) => tab.id && allowsCapture(tab.url ?? ''));
+  if (!tabs) return null;
+  const candidates = tabs.filter(eligible);
   let unconfirmed = candidates.length;
   const updates = candidates.map(async (tab) => {
     const tabId = tab.id!;
@@ -117,7 +124,7 @@ async function refresh(inject = false): Promise<number> {
     if (frameIds.length) unconfirmed -= 1;
   });
   await beforeDeadline(Promise.allSettled(updates), deadline);
-  return unconfirmed;
+  return { connectedSources: candidates.length - unconfirmed, unavailableSources: unconfirmed };
 }
 
 async function flushDocument(source: CaptureDocument, session: string, period: string): Promise<'confirmed' | 'missing' | 'unconfirmed'> {
@@ -206,13 +213,16 @@ function flushWarnings(state: Recording, result: FlushResult): ReturnType<typeof
   return warnings;
 }
 
-async function reportUnavailable(session: string, count: number): Promise<void> {
-  if (!count) return;
-  await serial(async () => {
+async function reportSources(recording: Recording, coverage: Coverage | null): Promise<Recording> {
+  return serial(async () => {
     const state = await current();
-    if (state?.session !== session) return;
-    await save({ ...state, deliveryIncomplete: true }, [{ event: draft(state, state.base, 'dropped',
-      { count, kind: 'capture.source.unavailable' }) }]);
+    if (state?.session !== recording.session) return recording;
+    const count = coverage?.unavailableSources ?? 1;
+    const next = { ...state, ...(state.period === recording.period ? coverage : null),
+      ...(count ? { deliveryIncomplete: true } : {}) };
+    await save(next, count ? [{ event: draft(state, state.base, 'dropped',
+      { count, kind: 'capture.source.unavailable' }) }] : []);
+    return next;
   });
 }
 
@@ -224,10 +234,10 @@ async function start(message: ControlMessage): Promise<Recording> {
     let process = uuidv7();
     let take = 1;
     if (isUuidV7(message.process)) {
-      const prior = (await (await core()).log.sessions(1000)).filter((event) => event.process === message.process);
-      if (!prior.length) throw new Error('Процесс не найден.');
+      const prior = await (await core()).log.lastTake(message.process);
+      if (prior === null) throw new Error('Процесс не найден.');
       process = message.process;
-      take = Math.max(...prior.map((entry) => entry.take)) + 1;
+      take = prior + 1;
     }
     const now = Date.now();
     const session = uuidv7();
@@ -244,8 +254,7 @@ async function start(message: ControlMessage): Promise<Recording> {
     await badge(state);
     return state;
   });
-  await reportUnavailable(started.session, await refresh(true));
-  return started;
+  return reportSources(started, await refresh(true));
 }
 
 async function finishPause(paused: Recording): Promise<void> {
@@ -270,8 +279,10 @@ async function pause(automatic: boolean): Promise<Recording | null> {
       return null;
     }
     const cutoff = Date.now();
-    const next: Recording = { ...state, mode: 'paused', cutoff, pausePending: true };
-    await save(next, [{ event: draft(next, next.base, 'session.pause', { reason: automatic ? 'idle' : 'user', cutoff }, uuidv7(), cutoff) }]);
+    const reason = automatic ? 'idle' : 'user';
+    const next: Recording = { ...state, mode: 'paused', cutoff, pausePending: true, pauseReason: reason,
+      harPaused: state.debuggerTab !== null || state.harPaused === true };
+    await save(next, [{ event: draft(next, next.base, 'session.pause', { reason, cutoff }, uuidv7(), cutoff) }]);
     await chrome.alarms.clear(IDLE_ALARM);
     await badge(next);
     return next;
@@ -287,13 +298,15 @@ async function resume(): Promise<Recording> {
     const now = Date.now();
     const period = uuidv7();
     const next: Recording = { ...previous, mode: 'recording', period, periodStartedAt: now, cutoff: null, pausePending: false, lastActivity: now };
+    delete next.pauseReason;
+    delete next.connectedSources;
+    delete next.unavailableSources;
     await save(next, [{ event: draft(next, next.base, 'session.resume', { reason: 'user' }, period, now) }]);
     await scheduleIdle(next);
     await badge(next);
     return next;
   });
-  await reportUnavailable(state.session, await refresh());
-  return state;
+  return reportSources(state, await refresh());
 }
 
 async function matchesBudget(state: Recording, signal: BudgetSignal): Promise<boolean> {
@@ -461,7 +474,7 @@ async function setDebugger(enabled: boolean, tabId?: unknown, expected?: Recordi
     const source = new DebuggerCapture(id, receive, () => debuggerBodies, closed);
     await source.start();
     debuggerSource = source;
-    await save({ ...state, debuggerTab: id });
+    await save({ ...state, debuggerTab: id, harPaused: false });
     return true;
   });
   if (refreshNeeded) await refresh();
@@ -500,20 +513,25 @@ async function control(message: ControlMessage): Promise<unknown> {
   if (message.op === 'stop') return stop();
   if (message.op === 'debugger') return setDebugger(message.enabled === true, message.tabId);
   if (message.op === 'mark' || message.op === 'confirm') return addMark(message);
+  if (message.op === 'history') return (await core()).log.history(message as HistoryOptions);
+  if (message.op === 'snapshots') return selectedSnapshots(await core(), message);
   if (message.op === 'status') {
     const state = await current();
     if (state?.mode === 'stopping') void stop().catch(report);
-    const { log, vault } = await core();
-    const sessions = await log.sessions();
-    const recent = state ? await log.recent(state.session, 100) : [];
+    const { log } = await core();
+    const [recent, settings, eligibleTabs] = await Promise.all([
+      state ? log.recent(state.session, 100) : [], log.statusSettings(),
+      chrome.tabs.query({}).then((tabs) => tabs.filter(eligible).length, () => null),
+    ]);
     const confirmed = new Set(recent.filter((entry) => entry.type === 'effect.confirm').map((entry) => entry.data.event));
     const effects = recent.filter((entry) => !confirmed.has(entry.id) && requiresConfirmation(entry));
-    const [snapshots, encryption] = await Promise.all([
-      exportSnapshots(sessions.filter((session) => session.session !== state?.session),
-        isUuidV7(message.referenceSession) ? message.referenceSession : undefined), vault.encryptionEnabled(),
-    ]);
-    return { state, sessions, snapshots, effects: effects.slice(0, 8), encryption,
+    const live: LiveStatus = { state, effects: effects.slice(0, 8), ...settings, eligibleTabs,
       runtime: { version: packageInfo.version, rules: RULES_VERSION } };
+    if (message.lightweight === true) return live;
+    const sessions = await log.sessions();
+    const snapshots = await exportSnapshots(sessions.filter((session) => session.session !== state?.session),
+      isUuidV7(message.referenceSession) ? message.referenceSession : undefined);
+    return { ...live, sessions, snapshots };
   }
   if (message.op === 'inspect' && isUuidV7(message.session)) return readEntries(message.session);
   if (message.op === 'references' && isUuidV7(message.session)) return discloseOptions(message.session, message.through);

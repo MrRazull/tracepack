@@ -1,54 +1,124 @@
 <!doctype html>
 <html lang="ru">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Tracepack</title>
-<link rel="stylesheet" href="popup.css">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Tracepack</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
 <body>
-  <header><h1>Tracepack</h1><span id="status" role="status">Подключение…</span></header>
+  <header>
+    <h1><span class="logo" aria-hidden="true"></span>Tracepack</h1>
+    <span id="status" role="status">Подключение…</span>
+  </header>
   <main>
-    <p id="stop-detail" role="status" hidden></p>
-    <form id="start-form">
-      <label for="goal">Цель сессии</label>
-      <input id="goal" maxlength="180" autocomplete="off">
-      <div class="buttons"><button type="submit" class="primary">Начать запись</button>
-        <button type="button" id="retry">Повторить попытку</button></div>
-    </form>
-    <section id="recording" hidden>
-      <p id="current-goal"></p>
-      <div class="buttons"><button id="pause">Пауза</button><button id="stop" class="primary">Завершить</button></div>
-      <form id="mark-form" class="mark">
-        <label for="mark">Метка к шагу</label>
-        <div class="buttons"><input id="mark" maxlength="160" autocomplete="off" required><button>Добавить</button></div>
+    <section id="connection" class="warning" hidden>
+      <p id="connection-note" role="alert"></p>
+      <button id="reconnect" type="button">Проверить ещё раз</button>
+    </section>
+    <details id="new-entry" class="panel" open>
+      <summary id="new-toggle" hidden>Новая запись</summary>
+      <form id="start-form" class="stack">
+        <label for="goal" class="row">Цель записи <span class="muted">Необязательно</span></label>
+        <input id="goal" maxlength="180" autocomplete="off" placeholder="Например, оформление заявки" disabled>
+        <p id="scope" class="hint tabs">Все доступные вкладки во всех окнах</p>
+        <p id="no-tabs" class="warning" hidden></p>
+        <button id="start" type="submit" class="primary" aria-describedby="scope" disabled>
+          <span class="record-icon" aria-hidden="true"></span>Начать запись
+        </button>
       </form>
-      <div class="buttons"><button id="screenshot">Снимок WebP</button><button id="har">Подключить HAR</button></div>
-      <section id="effects-section" hidden><h2>Изменяющие шаги</h2><ul id="effects"></ul></section>
-    </section>
-    <section id="exports" hidden>
-      <h2>Экспорт</h2>
-      <label for="session">Попытка</label>
-      <select id="session"></select>
-      <label for="revision">Версия записи</label>
-      <select id="revision"></select>
-      <label for="compare">Сравнить с попыткой</label>
-      <select id="compare"></select>
-      <div id="compare-version" hidden>
-        <label for="compare-revision">Версия для сравнения</label>
-        <select id="compare-revision"></select>
+    </details>
+    <section id="recording" class="panel stack" hidden>
+      <div class="row muted"><span id="take"></span><span id="started"></span></div>
+      <h2 id="current-goal"></h2>
+      <p id="coverage" class="hint" hidden></p>
+      <p id="capture-note" class="warning" role="status" hidden></p>
+      <div class="buttons">
+        <button id="pause">Пауза</button>
+        <button id="stop" class="primary">Завершить</button>
       </div>
-      <p id="revision-note" role="status"></p>
-      <div class="buttons"><button class="primary" id="export">Скачать ZIP</button></div>
-      <details id="private">
-        <summary>Сырые значения</summary>
-        <label for="reference">Значение для раскрытия</label>
-        <select id="reference"></select>
-        <div class="buttons"><button id="reveal">Скачать с раскрытием</button><button id="purge">Удалить raw</button></div>
-      </details>
+      <form id="mark-form">
+        <label for="mark">Метка к шагу</label>
+        <div class="buttons">
+          <input id="mark" maxlength="160" autocomplete="off" placeholder="Что важно запомнить?" required>
+          <button id="mark-submit" type="submit">Добавить</button>
+        </div>
+      </form>
+      <div class="buttons tools">
+        <button id="screenshot">Снимок WebP</button>
+        <button id="har" aria-pressed="false">Подключить HAR</button>
+      </div>
+      <p id="har-note" class="hint" hidden></p>
+      <section id="effects-section" hidden>
+        <h2>Подтвердите изменения</h2>
+        <ul id="effects"></ul>
+      </section>
     </section>
-    <label class="check"><input type="checkbox" id="encrypt">Шифровать новые записи vault</label>
-    <p id="message" role="status" aria-live="polite"></p>
-    <p id="runtime"></p>
+    <details id="history-panel" class="panel" open hidden>
+      <summary><span class="clock" aria-hidden="true"></span>История записей</summary>
+      <form id="search-form" role="search" hidden>
+        <div class="buttons">
+          <input id="search" type="search" maxlength="180" aria-label="Поиск по цели записи" placeholder="Поиск по цели записи" autocomplete="off">
+          <button type="submit">Найти</button>
+        </div>
+        <button id="clear-search" type="button" class="more" hidden>Сбросить поиск</button>
+        <p id="no-results" role="status" class="hint" hidden>Записей с такой целью нет.</p>
+      </form>
+      <section id="exports" class="stack">
+        <label class="sr-only" for="session">Попытка</label>
+        <select id="session"></select>
+        <button id="history-more" class="more" hidden>Показать более ранние записи</button>
+        <p id="selected-info" class="hint"></p>
+        <p id="stop-detail" class="warning" role="status" hidden></p>
+        <div id="version" hidden>
+          <label for="revision">Версия записи</label>
+          <select id="revision"></select>
+        </div>
+        <div id="comparison" hidden>
+          <label for="compare">Сравнить с попыткой</label>
+          <select id="compare"></select>
+          <button id="compare-more" class="more" hidden>Показать прежние попытки</button>
+        </div>
+        <div id="compare-version" hidden>
+          <label for="compare-revision">Версия для сравнения</label>
+          <select id="compare-revision"></select>
+        </div>
+        <p id="revision-note" role="status" class="warning" hidden></p>
+        <div class="buttons" id="export-actions">
+          <button id="export" class="primary" disabled><span class="download-icon" aria-hidden="true"></span>Скачать ZIP</button>
+          <button id="retry" disabled>Повторить попытку</button>
+        </div>
+        <div id="receipt" hidden>
+          <p id="message" role="status"></p>
+          <p id="download-name" class="hint"></p>
+          <button id="show-download" class="more" hidden>Показать в папке</button>
+          <button id="refresh-download" class="more" hidden>Проверить загрузку</button>
+        </div>
+        <details id="private">
+          <summary>Исходные значения</summary>
+          <div class="stack">
+            <p id="raw-scope" class="hint"></p>
+            <label for="reference">Значение для раскрытия</label>
+            <select id="reference"></select>
+            <button id="reveal" disabled>Скачать с раскрытием</button>
+            <button id="purge" class="danger" disabled>Удалить исходные значения</button>
+          </div>
+        </details>
+      </section>
+    </details>
+    <p id="notice" role="status" hidden></p>
+    <details id="settings">
+      <summary>Настройки и версия</summary>
+      <div class="stack">
+        <label class="check"><input type="checkbox" id="encrypt" disabled>Шифровать новые исходные значения</label>
+        <p id="runtime" class="hint"></p>
+      </div>
+    </details>
   </main>
+  <footer>
+    <span class="hint local">Данные на этом устройстве</span>
+    <kbd id="shortcut" aria-label="Начать или завершить запись" hidden></kbd>
+  </footer>
   <script type="module" src="popup.js"></script>
 </body>
 </html>

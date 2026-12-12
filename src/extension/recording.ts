@@ -18,6 +18,11 @@ export interface Recording extends JsonObject {
   lastActivity: number;
   cutoff: number | null;
   pausePending?: boolean;
+  pauseReason?: 'idle' | 'user';
+  harPaused?: boolean;
+  // Результат последней проверки вкладок при старте или возобновлении записи.
+  connectedSources?: number;
+  unavailableSources?: number;
   deliveryIncomplete?: boolean;
   base: Placement;
   disabled: OptionalCapture[];

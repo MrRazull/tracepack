@@ -163,6 +163,7 @@ export function startDomCapture(options: DomCaptureOptions): () => void {
   const doc = document;
   let active = true;
   const beforeInputs = new WeakMap<Element, BeforeInputInfo>();
+  const fieldPrivacy = new WeakMap<Element, ReturnType<typeof privacyTarget>>();
   const fingerprints = fingerprintReader(doc, options);
   const snapshotBefore = stateSnapshotReader(doc, fingerprints.revision);
   const pendingStates = new Set<PendingState>();
@@ -300,7 +301,7 @@ export function startDomCapture(options: DomCaptureOptions): () => void {
     const target = effectiveElement(eventElement(event));
     if (!target || !isEditableElement(target)) return;
     const dropped = createDropBag(options.emit);
-    const privacy = privacyTarget(target);
+    const privacy = privacyTarget(target, fieldPrivacy);
     const before = inputBaseline(target, dropped);
     const inputEvent = event as InputEvent;
     let data: string | null = null;
@@ -326,7 +327,7 @@ export function startDomCapture(options: DomCaptureOptions): () => void {
     const tag = target.tagName.toLowerCase();
     if (tag === 'select' || (tag === 'input' && (target as HTMLInputElement).type.toLowerCase() === 'file')) return;
     const dropped = createDropBag(options.emit);
-    const privacy = privacyTarget(target);
+    const privacy = privacyTarget(target, fieldPrivacy);
     const cached = beforeInputs.get(target);
     beforeInputs.delete(target);
     const inputType = cached?.inputType ?? inputTypeOf(event);
@@ -336,9 +337,10 @@ export function startDomCapture(options: DomCaptureOptions): () => void {
       inputType,
       beforeinput: cached ? { inputType: cached.inputType, data: null, isComposing: cached.isComposing } : { inputType, data: null, isComposing: (event as InputEvent).isComposing ?? false },
     };
-    if (privacy.password) {
+    if (privacy.password || cached?.password) {
       data.privacy = { password: true };
-      values.push(makeLocalValue({ raw: '', path: ['value'], origin: fieldOrigin(event, inputType), context: privacy.context, retainRaw: false }, dropped));
+      const context = { ...privacy.context, inputType: 'password' };
+      values.push(makeLocalValue({ raw: '', path: ['value'], origin: fieldOrigin(event, inputType), context, retainRaw: false }, dropped));
       dropped.add('privacy.password');
       if (cached?.password) dropped.add('privacy.password');
     } else {

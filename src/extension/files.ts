@@ -13,8 +13,12 @@ import type { ExportSnapshot } from '../export/revisions.js';
 import { toBase64, ZipSizeError, zipFiles } from '../export/zip.js';
 import { isUuidV7, isValueRef } from '../schema/events.js';
 import type { JsonObject, JsonValue, TraceEvent, ValueRef } from '../schema/events.js';
+import { deliver } from './delivery.js';
+import type { ExportResult } from './delivery.js';
 import { core, current, draft, serial } from './recording.js';
 import { lastRoute } from './routes.js';
+
+export type { ExportResult } from './delivery.js';
 
 export async function readEntries(session: string, maxBytes = 10_000_000): Promise<TraceEvent[]> {
   const { log } = await core();
@@ -162,40 +166,17 @@ async function reveal(log: EventLog, revisions: readonly ExportSnapshot[], refer
   throw new Error('Значение отсутствует в выбранных версиях попыток.');
 }
 
-export interface ExportResult {
-  id: number;
-  bytes: number;
-  format: 'bundle' | 'journal' | 'parts';
-  parts?: number;
-  partIds?: number[];
-}
-
-function download(archive: Uint8Array, filename: string, saveAs: boolean): Promise<number> {
-  return chrome.downloads.download({ url: 'data:application/zip;base64,' + toBase64(archive),
-    filename, saveAs, conflictAction: 'uniquify' });
-}
-
-async function downloadParts(log: EventLog, context: DownloadContext, saveAs: boolean): Promise<ExportResult> {
+async function downloadParts(log: EventLog, context: DownloadContext,
+  save: (archive: Uint8Array, basename: string) => Promise<void>): Promise<void> {
   const { revisions, disclosure } = context;
-  const folder = 'tracepack-' + revisions.map(({ session, through }) => session.slice(-12) + '-r' + through).join('_');
   const parts: JsonObject[] = [];
-  const partIds: number[] = [];
-  const save = async (archive: Uint8Array, name: string) => {
-    try { return await download(archive, folder + '/' + name, saveAs); }
-    catch (error) {
-      if (!partIds.length) throw error;
-      throw new Error('Скачивание прервано. В браузер передано частей · ' + partIds.length + '. Повторите экспорт выбранной версии.');
-    }
-  };
-  let bytes = 0;
   let events = 0;
   for await (const { range, archive } of journalParts(log, revisions)) {
     const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', archive));
     const sha256 = Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('');
-    partIds.push(await save(archive, range.file));
+    await save(archive, range.file);
     parts.push({ ...range, bytes: archive.length, sha256 });
     events += range.events;
-    bytes += archive.length;
   }
   const files: Record<string, string> = {
     'parts.manifest.json': stableJson({ schema: 1, format: 'tracepack-journal-parts', rules_version: RULES_VERSION,
@@ -203,9 +184,7 @@ async function downloadParts(log: EventLog, context: DownloadContext, saveAs: bo
     'README.md': '# Журнал Tracepack\n\nОпись перечисляет ZIP в порядке попыток и seq. В каждой части проверьте SHA-256 и извлеките файл из поля entry. Соедините его байты с остальными файлами этой попытки в порядке описи. Получится UTF-8 NDJSON с одной строкой на событие. Поле offset_bytes задаёт смещение фрагмента внутри крупного события.\n',
   };
   exportAudit(files, [], disclosure);
-  const manifest = zipFiles(files, true);
-  const id = await save(manifest, 'manifest.zip');
-  return { id, format: 'parts', parts: parts.length, partIds, bytes: bytes + manifest.length };
+  await save(zipFiles(files, true), 'manifest.zip');
 }
 
 export async function downloadBundle(message: ControlMessage): Promise<ExportResult> {
@@ -220,18 +199,18 @@ export async function downloadBundle(message: ControlMessage): Promise<ExportRes
     context.disclosure = await reveal(log, revisions, message.reference);
   }
   const events = await compactLog(log, revisions);
-  const saveAs = message.saveAs !== false;
+  const primary = revisions.find(({ session }) => session === (message.sessions as string[])[0])!;
+  const comparison = revisions.find(({ session }) => session !== primary.session);
+  const disclosed = context.disclosure !== undefined;
   if (events) {
     try {
       const { archive, format } = deriveDownload(events, context);
-      const name = format === 'journal' ? 'tracepack-journal-' : 'tracepack-';
-      const id = await download(archive, name + revisions[0]!.session.slice(-12) + '.zip', saveAs);
-      return { id, bytes: archive.length, format };
+      return deliver(primary, comparison, disclosed, format, message.saveAs !== false, (save) => save(archive));
     } catch (error) {
       if (!(error instanceof ZipSizeError)) throw error;
     }
   }
-  return downloadParts(log, context, message.saveAs === true);
+  return deliver(primary, comparison, disclosed, 'parts', message.saveAs === true, (save) => downloadParts(log, context, save));
 }
 
 export async function screenshot(): Promise<void> {

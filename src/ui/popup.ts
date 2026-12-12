@@ -1,339 +1,330 @@
-import { CONTROL_CHANNEL } from '../capture/protocol.js';
+import type { LiveStatus } from '../capture/protocol.js';
+import { allowsCapture } from '../capture/privacy.js';
 import { RULES_VERSION } from '../derive/bundle.js';
+import type { Recording } from '../extension/recording.js';
 import { isElementFingerprint } from '../schema/events.js';
 import type { TraceEvent } from '../schema/events.js';
-import type { Recording } from '../extension/recording.js';
-import type { ExportResult } from '../extension/files.js';
-import type { ExportSnapshot } from '../export/revisions.js';
-
-interface Status {
-  state: Recording | null;
-  sessions: TraceEvent[];
-  effects: TraceEvent[];
-  encryption: boolean;
-  snapshots?: Record<string, ExportSnapshot>;
-  runtime?: { version: string; rules: number };
-}
-
-interface Reference { ref: string; type: string; class: string; len: number; path: string; }
-interface Reply<T> { ok: boolean; value?: T; error?: string; }
-
-function byId<T extends HTMLElement>(id: string): T {
-  const element = document.getElementById(id);
-  if (!element) throw new Error('Элемент интерфейса не найден.');
-  return element as T;
-}
+import { checkDelivery, drawDelivery, saveArchive } from './downloads.js';
+import {
+  changeVersion, historyUI as history, loadReferences, refreshHistory, selectAttempt, selectComparison,
+  searchHistory, selectedAttempt, setHistoryDisabled, showEarlier,
+} from './history.js';
+import { announce, byId, clearNotice, hint, request, setText } from './view.js';
 
 const ui = {
-  status: byId<HTMLElement>('status'), message: byId<HTMLElement>('message'),
-  runtime: byId<HTMLElement>('runtime'), stopDetail: byId<HTMLElement>('stop-detail'),
-  start: byId<HTMLFormElement>('start-form'), goal: byId<HTMLInputElement>('goal'), retry: byId<HTMLButtonElement>('retry'),
-  recording: byId<HTMLElement>('recording'), current: byId<HTMLElement>('current-goal'),
-  pause: byId<HTMLButtonElement>('pause'), stop: byId<HTMLButtonElement>('stop'),
-  markForm: byId<HTMLFormElement>('mark-form'), mark: byId<HTMLInputElement>('mark'),
+  status: byId('status'), runtime: byId('runtime'), connection: byId('connection'),
+  entry: byId<HTMLDetailsElement>('new-entry'), start: byId<HTMLFormElement>('start-form'),
+  goal: byId<HTMLInputElement>('goal'), begin: byId<HTMLButtonElement>('start'),
+  recording: byId('recording'), current: byId('current-goal'), pause: byId<HTMLButtonElement>('pause'),
+  stop: byId<HTMLButtonElement>('stop'), markForm: byId<HTMLFormElement>('mark-form'),
+  mark: byId<HTMLInputElement>('mark'), add: byId<HTMLButtonElement>('mark-submit'),
   screenshot: byId<HTMLButtonElement>('screenshot'), har: byId<HTMLButtonElement>('har'),
-  effectSection: byId<HTMLElement>('effects-section'), effects: byId<HTMLUListElement>('effects'),
-  exports: byId<HTMLElement>('exports'), session: byId<HTMLSelectElement>('session'), compare: byId<HTMLSelectElement>('compare'),
-  revision: byId<HTMLSelectElement>('revision'), compareRevision: byId<HTMLSelectElement>('compare-revision'),
-  compareVersion: byId<HTMLElement>('compare-version'), revisionNote: byId<HTMLElement>('revision-note'),
-  save: byId<HTMLButtonElement>('export'), private: byId<HTMLDetailsElement>('private'), reference: byId<HTMLSelectElement>('reference'),
-  reveal: byId<HTMLButtonElement>('reveal'), purge: byId<HTMLButtonElement>('purge'), encrypt: byId<HTMLInputElement>('encrypt'),
+  effects: byId('effects'), encrypt: byId<HTMLInputElement>('encrypt'),
 };
 
-let status: Status | null = null;
+let live: LiveStatus | undefined;
 let busy = false;
-let refreshInFlight: Promise<void> | null = null;
-let workerUnreachable = false;
-let historyKey = '';
+let unreachable = false;
+let historyError = false;
+let starting = false;
+let restrictedTab = false;
+let waitingForStop = false;
+let pendingCompletion: Recording | undefined;
+let refreshInFlight: Promise<void> | undefined;
+let timer: number | undefined;
+let retryAfter = 0;
 let effectsKey = '';
-let referenceSession = '';
-let referenceRequest = 0;
-let timer = 0;
-const manifestVersion = chrome.runtime.getManifest().version;
-const chosen = new Map<string, number>();
-const histories = new Map<string, { through: number; revisions: ExportSnapshot[] }>();
+const manifest = chrome.runtime.getManifest().version;
+const time = new Intl.DateTimeFormat('ru-RU', { hour: '2-digit', minute: '2-digit' });
 
-async function request<T>(op: string, fields: Record<string, unknown> = {}): Promise<T> {
-  const reply = await chrome.runtime.sendMessage({ channel: CONTROL_CHANNEL, op, ...fields }) as Reply<T> | undefined;
-  if (!reply?.ok) throw new Error(reply?.error ?? 'Связь с воркером прервана.');
-  return reply.value as T;
+function incompatible(): boolean {
+  return unreachable || Boolean(live && (live.runtime?.version !== manifest || live.runtime?.rules !== RULES_VERSION));
 }
 
-function announce(text: string, error = false): void {
-  ui.message.textContent = text;
-  ui.message.dataset.error = String(error);
+function renderConnection(): void {
+  const runtime = unreachable ? undefined : live?.runtime;
+  const detail = runtime ? ' · воркер ' + runtime.version + ' · правила ' + runtime.rules :
+    live || unreachable ? ' · версия воркера и правил неизвестна' : '';
+  const instructions = unreachable
+    ? 'Расширение не ответило. Проверьте связь ещё раз. Если запись активна, не удаляйте расширение.'
+    : incompatible()
+    ? 'Перезагрузите Tracepack на странице расширений браузера. Ожидаемые правила ' + RULES_VERSION + '.'
+    : '';
+  setText(ui.runtime, 'Манифест ' + manifest + detail + (instructions ? '. ' + instructions : ''));
+  ui.connection.hidden = !instructions && !historyError;
+  setText(byId('connection-note'), instructions || (historyError ? 'Не удалось прочитать историю записей.' : ''));
 }
 
-function sessionLabel(session: TraceEvent): string {
-  const goal = typeof session.data.goal === 'string' && session.data.goal ? session.data.goal : 'Запись';
-  return 'Попытка ' + session.take + ' · ' + goal + ' · ' + new Date(session.ts).toLocaleString('ru-RU');
+function effectLabel(event: TraceEvent): string {
+  const target = event.data.element;
+  if (isElementFingerprint(target)) return target.name || target.text || target.path || 'Действие на странице';
+  if (typeof event.data.url === 'string') {
+    try { return (event.data.method ?? '') + ' ' + new URL(event.data.url).pathname; }
+    catch { return 'Запрос на изменение'; }
+  }
+  return 'Изменение на странице';
 }
 
-function history(): TraceEvent[] {
-  return status?.sessions.filter(({ session }) => session !== status?.state?.session && (!status?.snapshots || status.snapshots[session])) ?? [];
-}
-
-function compareChoices(): void {
-  const selected = ui.compare.value;
-  const base = history().find((event) => event.session === ui.session.value);
-  const comparable = history().filter((event) => event.process === base?.process && event.session !== base.session);
-  ui.compare.replaceChildren(new Option('Одна попытка', ''), ...comparable.map((event) => new Option(sessionLabel(event), event.session)));
-  if (comparable.some((event) => event.session === selected)) ui.compare.value = selected;
-  ui.compare.disabled = busy || !comparable.length;
-}
-
-function updateHistory(): void {
-  const sessions = history();
-  const key = sessions.map((event) => event.session).join('|');
-  if (key === historyKey) return;
-  historyKey = key;
-  const selected = ui.session.value;
-  ui.session.replaceChildren(...sessions.map((event) => new Option(sessionLabel(event), event.session)));
-  if (sessions.some((event) => event.session === selected)) ui.session.value = selected;
-  compareChoices();
-}
-
-function updateEffects(): void {
-  const effects = status?.effects ?? [];
-  ui.effectSection.hidden = effects.length === 0;
+function renderEffects(disabled: boolean): void {
+  const effects = live?.effects ?? [];
   const key = effects.map((event) => event.id).join('|');
-  if (key === effectsKey) return;
-  effectsKey = key;
-  ui.effects.replaceChildren(...effects.map((event) => {
-    const item = document.createElement('li');
-    const name = document.createElement('span');
-    const target = event.data.element;
-    name.textContent = isElementFingerprint(target) ? target.name || target.text || target.path
-      : typeof event.data.url === 'string' ? new URL(event.data.url).pathname : 'Изменение';
-    const confirm = document.createElement('button');
-    confirm.textContent = 'Подтвердить';
-    confirm.addEventListener('click', () => { void perform(async () => { await request('confirm', { id: event.id }); }); });
-    item.append(name, confirm);
-    return item;
-  }));
+  byId('effects-section').hidden = !effects.length;
+  if (key !== effectsKey) {
+    effectsKey = key;
+    ui.effects.replaceChildren(...effects.map((event) => {
+      const row = document.createElement('li');
+      const name = document.createElement('span');
+      name.textContent = effectLabel(event);
+      const button = document.createElement('button');
+      button.textContent = 'Подтвердить';
+      button.setAttribute('aria-label', 'Подтвердить шаг ' + event.seq + ' · ' + name.textContent);
+      button.addEventListener('click', () => {
+        void perform(ui.effects, async () => { await request('confirm', { id: event.id }); }, ui.pause);
+      });
+      row.append(name, button);
+      return row;
+    }));
+  }
+  for (const button of ui.effects.querySelectorAll('button')) button.disabled = disabled;
 }
 
-function drawVersions(session: string, select: HTMLSelectElement): string {
-  const latest = status?.snapshots?.[session];
-  if (!latest) {
-    select.replaceChildren();
-    delete select.dataset.key;
-    select.disabled = true;
-    return '';
+function renderRecording(state: Recording): void {
+  const paused = state.mode === 'paused';
+  const stopping = state.mode === 'stopping' || waitingForStop;
+  const disabled = busy || stopping || unreachable;
+  setText(byId('take'), 'Попытка ' + state.take);
+  setText(byId('started'), 'Начало в ' + time.format(state.openedAt));
+  setText(ui.current, state.goal || 'Запись без названия');
+  const connected = state.connectedSources;
+  hint(byId('coverage'), connected === undefined ? '' : 'Подключено вкладок при проверке · ' + connected);
+  const notices = [];
+  if (stopping) {
+    notices.push(state.stopDetail ? 'Достигнут лимит захвата. Сохраняю полученные события.' : 'Жду последние события со вкладок.');
+  } else {
+    if (paused) notices.push(state.pauseReason === 'idle' ? 'Автопауза после 90 секунд без действий.' : 'Вы приостановили запись.');
+    if (state.unavailableSources) notices.push('Вкладок без подтверждения · ' + state.unavailableSources + '. Обновите эти страницы.');
+    else if (connected === 0) notices.push('При запуске доступных вкладок не было. Откройте веб-страницу.');
+    if (state.disabled.includes('screenshots')) notices.push('Снимки отключены из-за нагрузки.');
   }
-  const pinned = chosen.get(session) ?? latest.through;
-  chosen.set(session, pinned);
-  let history = histories.get(session);
-  if (history?.through !== latest.through) {
-    const revisions = [latest, ...(history?.revisions ?? []).filter((item) => item.through !== latest.through)];
-    const updated = { through: latest.through, revisions };
-    histories.set(session, updated);
-    history = updated;
-    if (latest.firstThrough < latest.through) {
-      void request<ExportSnapshot[]>('revisions', { session }).then((all) => {
-        if (histories.get(session) === updated && all[0]?.through === latest.through) {
-          updated.revisions = all;
-          render();
-        }
-      }).catch(() => {
-        if (histories.get(session) === updated) histories.delete(session);
-        announce('Не удалось прочитать список версий.', true);
-      });
-    }
-  }
-  const key = session + ':' + history.revisions.map(({ through }) => through).join(',');
-  if (select.dataset.key !== key) {
-    select.replaceChildren(...history.revisions.map((revision) => {
-      const state = revision.incomplete ? 'неполная запись' : revision.legacy ? 'полнота не проверялась' : 'доставка подтверждена';
-      return new Option('До seq ' + revision.through + ' · ' + state, String(revision.through));
-    }));
-    select.dataset.key = key;
-  }
-  select.value = String(pinned);
-  select.disabled = busy || select.options.length < 2;
-  const take = status?.sessions.find((event) => event.session === session)?.take;
-  return pinned < latest.through ? 'Попытка ' + take + ' · доступна новая версия до seq ' + latest.through + '.' : '';
+  hint(byId('capture-note'), notices.join(' '));
+  setText(ui.pause, paused ? 'Продолжить' : 'Пауза');
+  ui.pause.dataset.paused = String(paused);
+  ui.pause.disabled = disabled;
+  ui.stop.disabled = disabled;
+  ui.mark.disabled = disabled;
+  ui.add.disabled = disabled;
+  ui.har.disabled = disabled || paused || incompatible();
+  ui.screenshot.disabled = ui.har.disabled || state.disabled.includes('screenshots');
+  setText(ui.har, state.debuggerTab ? 'Отключить HAR' : 'Подключить HAR');
+  ui.har.setAttribute('aria-pressed', String(Boolean(state.debuggerTab)));
+  hint(byId('har-note'), state.debuggerTab ? 'HAR подключён к одной вкладке.' :
+    state.harPaused ? 'Пауза отключила HAR. Подключите его снова, если нужны сетевые данные вкладки.' : '');
+  renderEffects(disabled);
 }
 
 function render(): void {
-  const state = status?.state;
-  const writing = state?.mode === 'recording';
-  const stopping = state?.mode === 'stopping';
-  const runtime = workerUnreachable ? undefined : status?.runtime;
-  const mismatch = workerUnreachable || (Boolean(status) && (runtime?.version !== manifestVersion || runtime?.rules !== RULES_VERSION));
-  ui.runtime.textContent = 'Манифест ' + manifestVersion + (runtime ? ' · воркер ' + runtime.version + ' · правила ' + runtime.rules
-    : status || workerUnreachable ? ' · версия воркера и правил неизвестна' : '')
-    + (mismatch ? '. Перезагрузите Tracepack на странице расширений браузера. Ожидаемые правила ' + RULES_VERSION + '.' : '');
-  ui.runtime.dataset.mismatch = String(mismatch);
-  ui.status.textContent = workerUnreachable ? 'Воркер недоступен' : !status ? 'Подключение…'
-    : writing ? 'Пишет' : state?.mode === 'paused' ? 'На паузе' : stopping ? 'Сохраняю запись…' : 'Готово';
-  ui.status.dataset.writing = String(writing);
-  ui.start.hidden = Boolean(state);
+  const state = live?.state;
+  const stopping = state?.mode === 'stopping' || waitingForStop;
+  const disabled = busy || !live || incompatible();
+  renderConnection();
+  ui.status.dataset.mode = unreachable ? 'offline' : stopping ? 'stopping' : state?.mode ?? 'idle';
+  setText(ui.status, unreachable ? 'Нет связи' : !live ? 'Подключение…' : starting && !state ? 'Подключаю вкладки…' : stopping ? 'Сохраняю запись…' :
+    state?.mode === 'recording' ? 'Пишет' : state?.mode === 'paused' ? 'На паузе' : 'Готово');
+  ui.entry.hidden = Boolean(state);
   ui.recording.hidden = !state;
-  ui.current.textContent = state?.goal ?? '';
-  ui.current.hidden = !state?.goal;
-  ui.pause.textContent = state?.mode === 'paused' ? 'Продолжить' : 'Пауза';
-  ui.har.textContent = state?.debuggerTab ? 'Отключить HAR' : 'Подключить HAR';
-  updateHistory();
-  const mostRecent = history()[0];
-  const last = mostRecent && status?.snapshots?.[mostRecent.session];
-  ui.stopDetail.textContent = state?.stopDetail ? 'Достигнут лимит захвата. Сохраняю полученные события.'
-    : !state && last?.budget ? 'Запись остановлена по лимиту. До остановки сохранено событий · ' + last.recorded.toLocaleString('ru-RU') : '';
-  ui.stopDetail.hidden = !ui.stopDetail.textContent;
-  ui.compareVersion.hidden = !ui.compare.value;
-  ui.revisionNote.textContent = [drawVersions(ui.session.value, ui.revision), drawVersions(ui.compare.value, ui.compareRevision)].filter(Boolean).join(' ');
-  updateEffects();
-  ui.exports.hidden = history().length === 0;
-  for (const item of ui.start.querySelectorAll('input, button')) {
-    (item as HTMLInputElement | HTMLButtonElement).disabled = busy || !status;
+  byId('new-toggle').hidden = history.panel.hidden;
+  if (history.panel.hidden) ui.entry.open = true;
+  if (state) renderRecording(state);
+  const noTabs = live?.eligibleTabs === 0;
+  hint(byId('no-tabs'), noTabs ? 'Откройте веб-страницу, доступную для записи.' :
+    restrictedTab ? 'Текущая страница недоступна для записи. Другие доступные вкладки будут записаны.' : '');
+  ui.goal.disabled = disabled;
+  ui.begin.disabled = disabled || noTabs;
+  setHistoryDisabled(disabled || historyError, Boolean(state));
+  history.retry.disabled ||= noTabs;
+  if (live) ui.encrypt.checked = live.encryption;
+  ui.encrypt.disabled = disabled;
+  drawDelivery();
+}
+
+async function synchronize(): Promise<void> {
+  const prior = live?.state;
+  try {
+    live = await request<LiveStatus>('status', { lightweight: true });
+    unreachable = false;
+    retryAfter = 0;
+  } catch {
+    unreachable = true;
+    retryAfter = Date.now() + 6000;
+    render();
+    return;
   }
-  ui.retry.disabled ||= !ui.session.value;
-  ui.pause.disabled = busy || stopping;
-  ui.stop.disabled = busy || stopping;
-  ui.mark.disabled = busy || stopping;
-  ui.screenshot.disabled = busy || !writing || state.disabled.includes('screenshots');
-  ui.har.disabled = busy || !writing;
-  ui.save.disabled = busy || mismatch || !ui.revision.value || Boolean(ui.compare.value && !ui.compareRevision.value);
-  ui.purge.disabled = busy || !ui.session.value;
-  ui.reveal.disabled = ui.save.disabled || !ui.reference.value;
-  ui.session.disabled = busy;
-  ui.compare.disabled = busy || ui.compare.options.length < 2;
-  ui.reference.disabled = busy;
-  ui.encrypt.disabled = busy || !status;
-  if (status) ui.encrypt.checked = status.encryption;
-  for (const button of ui.effects.querySelectorAll('button')) button.disabled = busy;
+  if (live.state && live.state.session !== prior?.session) {
+    history.panel.open = false;
+    history.private.open = false;
+    ui.mark.value = '';
+  }
+  if (prior && !live.state) pendingCompletion = prior;
+  if (pendingCompletion && !live.state) ui.entry.open = false;
+  render();
+  if (incompatible()) return;
+  try {
+    await refreshHistory(live.historyVersion, pendingCompletion);
+    if (pendingCompletion && !live.state) {
+      ui.entry.open = false;
+      ui.goal.value = '';
+    }
+    pendingCompletion = undefined;
+    historyError = false;
+  } catch {
+    historyError = true;
+    retryAfter = Date.now() + 6000;
+  }
+  render();
 }
 
 function refresh(): Promise<void> {
-  if (refreshInFlight) return refreshInFlight;
-  const watched = ui.private.open ? ui.session.value : '';
-  refreshInFlight = request<Status>('status', { referenceSession: watched }).then((result) => {
-    if (workerUnreachable) announce('');
-    workerUnreachable = false;
-    status = result;
-    if (watched && ui.session.value === watched && result.snapshots?.[watched]?.rawAvailable === false
-      && ui.reference.options[0]?.textContent !== 'Нет доступных значений') {
-      referenceRequest++;
-      ui.reference.replaceChildren(new Option('Нет доступных значений', ''));
-    }
-    render();
-  }, (error: unknown) => {
-    workerUnreachable = true;
-    render();
-    throw error;
-  }).finally(() => { refreshInFlight = null; });
+  refreshInFlight ??= synchronize().finally(() => { refreshInFlight = undefined; });
   return refreshInFlight;
 }
 
-async function perform(action: () => Promise<void>): Promise<void> {
+async function perform(anchor: HTMLElement, action: () => Promise<void>, focus?: HTMLElement, sync = true): Promise<void> {
   if (busy) return;
+  const previous = document.activeElement;
   busy = true;
-  announce('');
+  clearNotice();
   render();
-  try { await action(); await refreshInFlight; await refresh(); }
-  catch (error) { announce(error instanceof Error ? error.message : 'Операция прервана.', true); }
-  finally { busy = false; render(); }
-}
-
-async function loadReferences(force = false): Promise<void> {
-  const session = ui.session.value;
-  const through = Number(ui.revision.value);
-  const key = session + ':' + through;
-  if (!ui.private.open || !session || (!force && referenceSession === key)) return;
-  referenceSession = key;
-  const generation = ++referenceRequest;
-  ui.reference.replaceChildren(new Option('Выберите значение', ''));
+  let success = false;
   try {
-    const refs = await request<Reference[]>('references', { session, through });
-    if (generation !== referenceRequest || ui.session.value !== session || Number(ui.revision.value) !== through) return;
-    const options = refs.map((ref) => new Option(ref.type + ' · ' + ref.path + ' · ' + ref.class + ' · ' + ref.len + ' симв. · ' + ref.ref.slice(-6), ref.ref));
-    if (options.length) ui.reference.append(...options);
-    else ui.reference.replaceChildren(new Option('Нет доступных значений', ''));
+    await refreshInFlight;
+    await action();
+    if (sync) await refresh();
+    success = true;
   } catch (error) {
-    if (generation !== referenceRequest) return;
-    referenceSession = '';
-    announce(error instanceof Error ? error.message : 'Список значений недоступен.', true);
+    announce(anchor, error instanceof Error ? error.message : 'Операция прервана.', true);
+  } finally {
+    busy = false;
+    starting = false;
+    waitingForStop = false;
+    render();
+    const target = success && focus ? focus : previous;
+    if (target instanceof HTMLElement && (document.activeElement === document.body || document.activeElement === previous)) {
+      target.focus();
+    }
   }
-  render();
-}
-
-async function saveArchive(reference?: string): Promise<void> {
-  const sessions = [ui.session.value, ui.compare.value].filter(Boolean);
-  const snapshots = Object.fromEntries(sessions.map((session) => [session, chosen.get(session)]));
-  const answer = await request<ExportResult>('export', { sessions, snapshots, ...(reference ? { reference, disclose: true } : {}) });
-  const message = answer.format === 'parts' ? 'Скачивается опись и архивы журнала · частей ' + answer.parts
-    : answer.format === 'journal' ? 'Скачивается ZIP с журналом записи' : 'Загрузка начата';
-  announce(message + ' · ' + answer.bytes.toLocaleString('ru-RU') + ' байт');
 }
 
 ui.start.addEventListener('submit', (event) => {
   event.preventDefault();
-  void perform(async () => { await request('start', { goal: ui.goal.value.trim() }); });
+  if (ui.begin.disabled) return;
+  starting = true;
+  void perform(ui.start, async () => { await request('start', { goal: ui.goal.value.trim() }); }, ui.pause);
 });
-ui.retry.addEventListener('click', () => {
-  const previous = history().find((event) => event.session === ui.session.value);
-  if (previous) void perform(async () => { await request('start', { goal: ui.goal.value.trim() || previous.data.goal || '', process: previous.process }); });
+history.retry.addEventListener('click', () => {
+  const previous = selectedAttempt();
+  if (!previous) return;
+  starting = true;
+  void perform(byId('export-actions'), async () => {
+    await request('start', { goal: ui.goal.value.trim() || previous.data.goal || '', process: previous.process });
+  }, ui.pause);
 });
 ui.pause.addEventListener('click', () => {
-  void perform(async () => { await request(status?.state?.mode === 'paused' ? 'resume' : 'pause'); });
+  const op = live?.state?.mode === 'paused' ? 'resume' : 'pause';
+  void perform(ui.pause.parentElement!, async () => { await request(op); }, ui.pause);
 });
-ui.stop.addEventListener('click', () => { void perform(async () => { await request('stop'); }); });
+ui.stop.addEventListener('click', () => {
+  waitingForStop = true;
+  void perform(ui.stop.parentElement!, async () => { await request('stop'); }, history.save);
+});
 ui.markForm.addEventListener('submit', (event) => {
   event.preventDefault();
-  void perform(async () => { await request('mark', { text: ui.mark.value.trim() }); ui.mark.value = ''; });
+  if (ui.add.disabled) return;
+  void perform(ui.markForm, async () => {
+    await request('mark', { text: ui.mark.value.trim() });
+    ui.mark.value = '';
+    announce(ui.markForm, 'Метка добавлена');
+  }, ui.mark);
 });
 ui.har.addEventListener('click', () => {
-  void perform(async () => { await request('debugger', { enabled: !status?.state?.debuggerTab }); });
+  void perform(ui.har.parentElement!, async () => { await request('debugger', { enabled: !live?.state?.debuggerTab }); });
 });
 ui.screenshot.addEventListener('click', () => {
-  void perform(async () => { await request('screenshot'); announce('Снимок сохранён'); });
+  void perform(ui.screenshot.parentElement!, async () => { await request('screenshot'); announce(ui.screenshot.parentElement!, 'Снимок сохранён'); });
 });
-ui.session.addEventListener('change', () => { compareChoices(); render(); void loadReferences(); });
-ui.compare.addEventListener('change', render);
-ui.revision.addEventListener('change', () => {
-  chosen.set(ui.session.value, Number(ui.revision.value));
-  render();
-  void loadReferences();
+history.more.addEventListener('click', () => {
+  void perform(history.more, () => showEarlier(false), history.session, false);
 });
-ui.compareRevision.addEventListener('change', () => {
-  chosen.set(ui.compare.value, Number(ui.compareRevision.value));
-  render();
+history.searchForm.addEventListener('submit', (event) => {
+  event.preventDefault();
+  const query = history.search.value.trim();
+  void perform(history.searchForm, () => searchHistory(query), history.search, false);
 });
-ui.private.addEventListener('toggle', () => { void loadReferences(); });
-ui.reference.addEventListener('change', render);
-ui.save.addEventListener('click', () => { void perform(() => saveArchive()); });
-ui.reveal.addEventListener('click', () => {
-  const reference = ui.reference.value;
-  if (reference && window.confirm('Добавить выбранное сырое значение в ZIP? Разрешение будет записано в журнал.')) {
-    void perform(() => saveArchive(reference));
+history.clearSearch.addEventListener('click', () => {
+  void perform(history.searchForm, () => searchHistory(''), history.search, false);
+});
+history.compareMore.addEventListener('click', () => {
+  void perform(history.compareMore, () => showEarlier(true), history.compare, false);
+});
+history.session.addEventListener('change', () => {
+  const value = history.session.value;
+  void perform(history.session, () => selectAttempt(value), history.session, false);
+});
+history.compare.addEventListener('change', () => {
+  const value = history.compare.value;
+  void perform(history.compare, () => selectComparison(value), history.compare, false);
+});
+history.revision.addEventListener('change', () => { changeVersion(false); render(); });
+history.compareRevision.addEventListener('change', () => { changeVersion(true); render(); });
+history.private.addEventListener('toggle', () => { void loadReferences(); });
+history.reference.addEventListener('change', render);
+history.save.addEventListener('click', () => { void perform(byId('export-actions'), () => saveArchive(), history.save, false); });
+history.reveal.addEventListener('click', () => {
+  const reference = history.reference.value;
+  const take = selectedAttempt()?.take;
+  if (reference && window.confirm('Добавить выбранное значение в ZIP? Попытка ' + take + ', до события №' +
+    history.revision.value + '. Разрешение будет записано в журнал.')) {
+    void perform(history.reveal, () => saveArchive(reference), history.reveal, false);
   }
 });
-ui.purge.addEventListener('click', () => {
-  const session = ui.session.value;
-  if (session && window.confirm('Удалить сырые значения этой попытки? Журнал сохранит метаданные и связи.')) {
-    void perform(async () => {
+history.purge.addEventListener('click', () => {
+  const session = history.session.value;
+  if (session && window.confirm('Удалить исходные значения для всех версий попытки ' + selectedAttempt()?.take +
+    '? Восстановить их будет нельзя. Журнал и связи сохранятся. Поздние события придут без исходных значений.')) {
+    void perform(history.purge, async () => {
       const count = await request<number>('purge', { session });
       await loadReferences(true);
-      announce('Удалено сырых значений · ' + count.toLocaleString('ru-RU'));
+      announce(history.purge, 'Удалено значений · ' + count.toLocaleString('ru-RU'));
     });
   }
 });
 ui.encrypt.addEventListener('change', () => {
   const enabled = ui.encrypt.checked;
-  void perform(async () => { await request('encryption', { enabled }); });
+  void perform(ui.encrypt.parentElement!, async () => { await request('encryption', { enabled }); });
 });
+byId('reconnect').addEventListener('click', () => { void refresh(); });
 
 function updatePolling(): void {
-  if (timer) clearInterval(timer);
-  timer = 0;
+  window.clearInterval(timer);
   if (document.visibilityState !== 'visible') return;
   const poll = (): void => {
-    if (!busy) void refresh().catch((error: unknown) => announce(error instanceof Error ? error.message : 'Статус недоступен.', true));
+    if (busy) return;
+    if (Date.now() >= retryAfter) void refresh();
+    void checkDelivery();
   };
   poll();
   timer = window.setInterval(poll, 1500);
 }
 
 render();
+void chrome.tabs.query({ active: true, lastFocusedWindow: true }).then(([tab]) => {
+  if (!tab?.url || tab.url.startsWith(chrome.runtime.getURL(''))) return;
+  restrictedTab = !allowsCapture(tab.url);
+  render();
+}).catch(() => undefined);
+void chrome.commands.getAll().then((commands) => {
+  const shortcut = commands.find(({ name }) => name === 'toggle-recording')?.shortcut;
+  if (shortcut) hint(byId('shortcut'), shortcut);
+}).catch(() => undefined);
+void checkDelivery(true);
 document.addEventListener('visibilitychange', updatePolling);
 updatePolling();

@@ -33,7 +33,7 @@ export interface PreparedValue {
 }
 
 export interface Vault {
-  prepareValue(input: RawValueInput): Promise<PreparedValue>;
+  prepareValue(input: RawValueInput, resolveOrigin?: (hash: string) => EventOrigin | null): Promise<PreparedValue>;
   hasRaw(session: string, ref?: string): Promise<boolean>;
   availableRefs(session: string, refs: readonly string[]): Promise<ReadonlySet<string>>;
   readRaw(ref: string): Promise<string | null>;
@@ -92,9 +92,21 @@ export function createVault(
   purge: (session: string) => Promise<number>,
 ): { readonly vault: Vault; readonly staged: StagedVault } {
   const staged = new WeakMap<PreparedValue, Omit<VaultRecord, 'session'>>();
+  // Ключи установки постоянны. Режим шифрования и запрет после очистки проверяются отдельно.
+  const keys = new Map<string, Promise<CryptoKey>>();
+  function keyFor(name: string): Promise<CryptoKey> {
+    const pending = keys.get(name);
+    if (pending) return pending;
+    const loaded = persistentKey(db, name).catch((error: unknown) => {
+      keys.delete(name);
+      throw error;
+    });
+    keys.set(name, loaded);
+    return loaded;
+  }
 
   const vault: Vault = {
-    async prepareValue(input) {
+    async prepareValue(input, resolveOrigin) {
       const { id, raw, origin, context } = input;
       if (!isUuidV7(id) || typeof raw !== 'string') throw new TypeError('Некорректный ввод для vault.');
       const originSnapshot = structuredClone(origin);
@@ -102,24 +114,26 @@ export function createVault(
       const ref = classification.retainRaw && input.retainRaw !== false ? 'vault:' + id : null;
       // JSON-строка сохраняет отдельные суррогатные единицы UTF-16.
       const encoded = encoder.encode(JSON.stringify(raw));
-      const key = await persistentKey(db, HMAC_KEY);
+      const key = await keyFor(HMAC_KEY);
       const signature = await crypto.subtle.sign('HMAC', key, encoded);
+      const hash: ValueRef['hash'] = `hmac:${toHex(signature)}`;
+      const resolved = resolveOrigin?.(hash);
       const value: ValueRef = {
         raw_ref: ref,
-        hash: `hmac:${toHex(signature)}`,
+        hash,
         class: classification.class,
         len: raw.length,
-        origin: originSnapshot,
+        origin: resolved ? structuredClone(resolved) : originSnapshot,
       };
       if (!isValueRef(value)) throw new TypeError('Некорректное происхождение значения.');
-      freezeJson(originSnapshot);
+      freezeJson(value.origin);
       const prepared = Object.freeze({ value: Object.freeze(value) });
       if (ref === null) return prepared;
 
       let payload: VaultPayload;
       if (await readSetting<boolean>(db, ENCRYPTION_SETTING)) {
         const iv = crypto.getRandomValues(new Uint8Array(12));
-        const aesKey = await persistentKey(db, AES_KEY);
+        const aesKey = await keyFor(AES_KEY);
         const ciphertext = await crypto.subtle.encrypt(
           { name: 'AES-GCM', iv, additionalData: encoder.encode(ref) },
           aesKey,

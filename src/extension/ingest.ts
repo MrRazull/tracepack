@@ -201,14 +201,15 @@ export async function ingest(recording: Recording, route: Route, message: BatchM
     const prepared: PreparedValue[] = [];
     let slots = true;
     for (const field of input.values ?? []) {
-      let value = await vault.prepareValue(field);
-      let origin: EventOrigin | null = null;
-      if (field.origin.kind === 'clipboard' && field.origin.from === undefined) {
-        origin = usedClipboard(previous, entry, value.value.hash);
-      } else if (entry.type === 'input' && (field.origin.kind === 'unknown' || field.origin.kind === 'autofill')) {
-        origin = apiOrigin(previous, entry, value.value.hash) ?? urlOrigin(field.raw, localUrl);
-      }
-      if (origin) value = await vault.prepareValue({ ...field, origin });
+      const value = await vault.prepareValue(field, (hash) => {
+        if (field.origin.kind === 'clipboard' && field.origin.from === undefined) {
+          return usedClipboard(previous, entry, hash);
+        }
+        if (entry.type === 'input' && (field.origin.kind === 'unknown' || field.origin.kind === 'autofill')) {
+          return apiOrigin(previous, entry, hash) ?? urlOrigin(field.raw, localUrl);
+        }
+        return null;
+      });
       if (!setSlot(entry.data, field.path, value.value)) { slots = false; break; }
       prepared.push(value);
     }

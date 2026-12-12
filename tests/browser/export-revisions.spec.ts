@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
-import { isAbsolute, relative } from 'node:path';
+import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative } from 'node:path';
 import { expect, test } from '@playwright/test';
 import type { Page, TestInfo } from '@playwright/test';
 import { loadTracepack } from '../fixtures/browser/extension.js';
@@ -84,7 +85,8 @@ test('popup закрепляет версию, показывает поздне
       const marker = { ...common, id: uuidv7(), type: 'session.recovered', data: { incomplete: true } };
       try { return (await core.log.append([{ event: action }, { event: marker }]))[1]!.seq; } finally { core.close(); }
     }, { session: first.session, process: first.process });
-    await expect(popup.locator('#revision-note')).toContainText('новая версия до seq ' + head);
+    await expect(popup.locator('#revision-note')).toContainText('доступна версия до события №' + head);
+    await expect(popup.locator('#revision-note')).toContainText('включить поздние события');
     await expect(popup.locator('#revision')).toHaveValue(String(first.through));
     expect((await clickArchive(popup, info))[0]!.equals(initial!)).toBe(true);
     await popup.locator('#revision').selectOption(String(head));
@@ -147,9 +149,15 @@ test('popup требует перезагрузить несовпадающий
       }, previous);
       await popup.goto(new URL('popup.html', extension.page.url()).href);
       const details = popup.locator('#runtime');
-      await expect(details).toContainText('Перезагрузите Tracepack');
       await expect(details).toContainText(previous && previous !== 'offline' ? 'воркер 0.1.1 · правила 4' : 'версия воркера и правил неизвестна');
-      await expect(details).toContainText('Ожидаемые правила 7');
+      if (previous === 'offline') {
+        await expect(popup.locator('#connection-note')).toContainText('Расширение не ответило');
+        await expect(popup.locator('#reconnect')).toBeEnabled();
+      } else {
+        await expect(details).toContainText('Перезагрузите Tracepack');
+        await expect(details).toContainText('Ожидаемые правила 7');
+      }
+      await expect(popup.locator('#start')).toBeDisabled();
       await popup.close();
     }
   } finally { await extension.context.close(); }
@@ -177,25 +185,46 @@ test('две попытки суммарно больше 5 МБ сохраня�
 for (const mb of [5, 10, 16]) {
   test('popup выгружает все события и идентичную опись попытки около ' + mb + ' МБ', async ({}, info) => {
     test.setTimeout(150_000);
-    const extension = await loadTracepack(info);
-    const popup = extension.page;
+    const parent = await realpath(tmpdir());
+    const profile = await mkdtemp(join(parent, 'tracepack-parts-'));
+    let active: Awaited<ReturnType<typeof loadTracepack>> | undefined;
     try {
+      const extension = await loadTracepack(info, profile);
+      active = extension;
+      const popup = extension.page;
       const attempt = await seed(popup, mb * 1_000_000 + 32_000);
       const outgoing: string[] = [];
       extension.context.on('request', (request) => { if (/^https?:/i.test(request.url())) outgoing.push(new URL(request.url()).origin); });
       await popup.goto(new URL('popup.html', popup.url()).href);
+      if (mb === 5) {
+        await popup.locator('#private summary').click();
+        await popup.locator('#reference').selectOption(attempt.ref);
+        popup.once('dialog', (dialog) => dialog.accept());
+        const disclosed = await clickArchive(popup, info, '#reveal');
+        expect(readZip(disclosed.at(-1)!).get('disclosure.json')!.toString()).toContain('synthetic@example.invalid');
+        await expect(popup.locator('#message')).toContainText('С раскрытием');
+      }
       const files = await clickArchive(popup, info);
       await expect(popup.locator('#message')).toContainText('опись и архивы');
+      await expect(popup.locator('#message')).toContainText('Без раскрытия');
+      expect(readZip(files.at(-1)!).has('disclosure.json')).toBe(false);
       const again = await clickArchive(popup, info);
       const digest = (file: Buffer) => createHash('sha256').update(file).digest('hex');
       expect(again.map(digest)).toEqual(files.map(digest));
       const manifestFile = readZip(files.at(-1)!).get('parts.manifest.json')!;
       const manifest = JSON.parse(manifestFile.toString()) as {
-        events: number; revisions: ExportSnapshot[]; parts: { entry: string; from: number; through: number; sha256: string }[];
+        events: number; revisions: ExportSnapshot[]; parts: { file: string; entry: string; from: number; through: number; sha256: string }[];
       };
       expect(manifest.revisions).toMatchObject([{ through: attempt.through, incomplete: true }]);
       expect(manifest.events).toBe(attempt.ids.length);
       expect(manifest.parts).toHaveLength(files.length - 1);
+      const delivered = await downloads(popup);
+      const directories = new Set(delivered.map(({ filename }) => dirname(filename)));
+      expect(directories.size).toBe(mb === 5 ? 3 : 2);
+      for (const directory of directories) {
+        const names = delivered.filter(({ filename }) => dirname(filename) === directory).map(({ filename }) => basename(filename));
+        expect(names).toEqual([...manifest.parts.map((part) => part.file), 'manifest.zip']);
+      }
       const ids: string[] = [];
       for (const [index, part] of manifest.parts.entries()) {
         const buffer = files[index]!;
@@ -213,6 +242,11 @@ for (const mb of [5, 10, 16]) {
       await info.attach('parts.json', { contentType: 'application/json', body: JSON.stringify({
         bytes: attempt.bytes, events: ids.length, parts: manifest.parts.length, manifestSha256: digest(manifestFile),
       }) });
-    } finally { await extension.context.close(); }
+    } finally {
+      await active?.context.close();
+      expect(dirname(await realpath(profile))).toBe(parent);
+      expect(basename(profile)).toMatch(/^tracepack-parts-/);
+      await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    }
   });
 }

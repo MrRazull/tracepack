@@ -1,13 +1,21 @@
 export const DATABASE_NAME = 'tracepack';
-const DATABASE_VERSION = 2;
+const DATABASE_VERSION = 3;
 
-export const STORES = { events: 'events', vault: 'vault', settings: 'settings' } as const;
+export const STORES = { events: 'events', vault: 'vault', settings: 'settings', starts: 'starts' } as const;
 export const INDEXES = {
   bySessionSeq: 'bySessionSeq', bySessionTypeSeq: 'bySessionTypeSeq', byTypeTime: 'byTypeTime', byRawRef: 'byRawRef',
+  byProcessTime: 'byProcessTime', byProcessTake: 'byProcessTake',
 } as const;
 
 export const ENCRYPTION_SETTING = 'vault.encryptNew';
 export const RAW_PURGED_SESSION_PREFIX = 'vault.rawPurged:';
+
+// Два индекса нужны только для начал попыток. Индексировать каждый клик и сетевой запрос дорого.
+export function indexStart(starts: IDBObjectStore, { id, process, take, ts }: {
+  id: string; process: string; take: number; ts: number;
+}): void {
+  starts.add({ id, process, take, ts });
+}
 
 export function requestResult<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -65,6 +73,21 @@ export async function openDatabase(): Promise<IDBDatabase> {
       const events = request.transaction!.objectStore(STORES.events);
       events.createIndex(INDEXES.bySessionTypeSeq, ['session', 'type', 'seq']);
       events.createIndex(INDEXES.byTypeTime, ['type', 'ts', 'id']);
+    }
+    if (oldVersion < 3) {
+      const starts = db.createObjectStore(STORES.starts, { keyPath: 'id' });
+      starts.createIndex(INDEXES.byProcessTime, ['process', 'ts', 'id']);
+      starts.createIndex(INDEXES.byProcessTake, ['process', 'take']);
+      if (oldVersion > 0) {
+        const index = request.transaction!.objectStore(STORES.events).index(INDEXES.byTypeTime);
+        const scan = index.openCursor(IDBKeyRange.bound(['session.start'], ['session.start', []]));
+        scan.addEventListener('success', () => {
+          const cursor = scan.result;
+          if (!cursor) return;
+          indexStart(starts, cursor.value);
+          cursor.continue();
+        });
+      }
     }
   }, { once: true });
 
