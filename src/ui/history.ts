@@ -23,6 +23,7 @@ export const historyUI = {
   reference: byId<HTMLSelectElement>('reference'),
   reveal: byId<HTMLButtonElement>('reveal'),
   fieldTexts: byId<HTMLUListElement>('field-texts'),
+  selectAllFields: byId<HTMLButtonElement>('select-all-fields'),
   exportFields: byId<HTMLButtonElement>('export-fields'),
   purge: byId<HTMLButtonElement>('purge'),
 };
@@ -247,6 +248,8 @@ function resetReferences(): void {
   ui.reveal.disabled = true;
   ui.fieldTexts.replaceChildren();
   ui.fieldTexts.hidden = true;
+  ui.selectAllFields.hidden = true;
+  ui.selectAllFields.disabled = true;
   ui.exportFields.hidden = true;
   ui.exportFields.disabled = true;
   hint(byId('field-text-note'), '');
@@ -322,7 +325,9 @@ function showFieldTexts(result: FieldTextChoices, session: string, through: numb
   });
   ui.fieldTexts.replaceChildren(...rows);
   ui.fieldTexts.hidden = !rows.length;
-  ui.exportFields.hidden = !result.fields.some((item) => item.ref !== undefined);
+  const selectable = result.fields.filter((item) => item.ref !== undefined).length;
+  ui.selectAllFields.hidden = selectable < 2;
+  ui.exportFields.hidden = selectable === 0;
   hint(byId('field-text-note'), !rows.length ? 'В этой версии нет записей итогового текста полей.'
     : result.total > rows.length ? 'Показано ' + rows.length + ' из ' + result.total + ' полей. Отметьте текст для ZIP.'
       : 'Отметьте текст для ZIP. Значения можно посмотреть локально.');
@@ -335,9 +340,20 @@ export function selectedFieldRefs(): string[] {
 
 function updateFieldExport(): void {
   const count = selectedFieldRefs().length;
+  const available = ui.fieldTexts.querySelectorAll('input[type="checkbox"]').length;
   ui.exportFields.disabled = ui.save.disabled || count === 0;
+  ui.selectAllFields.disabled = ui.save.disabled || available < 2;
+  setText(ui.selectAllFields, available > 0 && available === count ? 'Снять все отметки' : 'Отметить все доступные поля в списке');
   setText(ui.exportFields, 'Скачать ZIP с текстом' + (count ? ' (' + count + ')' : ''));
 }
+
+ui.selectAllFields.addEventListener('click', () => {
+  if (ui.selectAllFields.disabled) return;
+  const choices = [...ui.fieldTexts.querySelectorAll<HTMLInputElement>('input[type="checkbox"]:enabled')];
+  const checked = choices.some((input) => !input.checked);
+  for (const input of choices) input.checked = checked;
+  updateFieldExport();
+});
 
 export async function loadReferences(force = false): Promise<void> {
   const session = ui.session.value;

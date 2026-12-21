@@ -167,7 +167,14 @@ test('выбирает точный итоговый текст полей в po
     await memoRow.getByRole('button', { name: /Скрыть текст/ }).click();
     await expect(memoRow.locator('pre')).toHaveText('');
     await memoRow.getByRole('checkbox').check();
-    await editorRow.getByRole('checkbox').check();
+    const allFields = popup.getByRole('button', { name: 'Отметить все доступные поля в списке' });
+    await expect(allFields).toBeVisible();
+    await allFields.click();
+    await expect(editorRow.getByRole('checkbox')).toBeChecked();
+    await expect(popup.locator('#field-texts input:checked')).toHaveCount(2);
+    await popup.getByRole('button', { name: 'Снять все отметки' }).click();
+    await expect(popup.locator('#export-fields')).toBeDisabled();
+    await allFields.click();
     await expect(popup.locator('#export-fields')).toHaveText('Скачать ZIP с текстом (2)');
     expect(await popup.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
     await popup.screenshot({ path: info.outputPath('field-text-popup.png'), fullPage: true });

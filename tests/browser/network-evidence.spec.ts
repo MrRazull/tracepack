@@ -4,6 +4,7 @@ import { expect, test } from '@playwright/test';
 import type { Page } from '@playwright/test';
 import { loadTracepack } from '../fixtures/browser/extension.js';
 import { derive } from '../../src/derive/bundle.js';
+import { isValueRef } from '../../src/schema/events.js';
 import type { TraceEvent } from '../../src/schema/events.js';
 
 test.describe.configure({ timeout: 60_000 });
@@ -89,6 +90,36 @@ async function openStreams(page: Page, group: string): Promise<void> {
     return [state.fetchHeaders, state.xhrHeaders, state.fetchLast, state.xhrLast];
   })).toEqual(['202', '202', undefined, undefined]);
 }
+
+test('записывает все повторные фильтры из URLSearchParams', async ({}, info) => {
+  const site = await localResponses();
+  const extension = await loadTracepack(info);
+  try {
+    const page = await extension.context.newPage();
+    await page.goto(site.url);
+    const { session } = await extension.control<{ session: string }>('start', { tabId: await extension.tabId(site.url) });
+    const posting = page.waitForRequest((request) => new URL(request.url()).pathname === '/results');
+    const status = await page.evaluate(async () => (await fetch('/results', {
+      method: 'POST', body: new URLSearchParams([['category', 'books'], ['category', 'gifts'], ['category', 'books'], ['view', 'table']]),
+    })).status);
+    expect(status).toBe(201);
+    expect(new URLSearchParams((await posting).postData()!).getAll('category')).toEqual(['books', 'gifts', 'books']);
+    await extension.control('stop');
+    const events = await extension.control<TraceEvent[]>('inspect', { session });
+    const network = events.find((event) => event.type === 'net' && event.data.method === 'POST');
+    expect(network?.data.req_shape).toEqual(['category[]', 'view']);
+    const body = network?.data.body_values;
+    const value = body && typeof body === 'object' && !Array.isArray(body) ? body.req : null;
+    if (!isValueRef(value) || !value.raw_ref) throw new Error('В фикстуре отсутствует сохранённое тело запроса.');
+    const captured = await extension.page.evaluate(async (ref) => {
+      const { openTracepackCore } = await import(chrome.runtime.getURL('core.js')) as typeof import('../../src/core/index.js');
+      const core = await openTracepackCore();
+      try { return await core.vault.readRaw(ref); }
+      finally { core.close(); }
+    }, value.raw_ref);
+    expect(JSON.parse(captured!)).toEqual({ category: ['books', 'gifts', 'books'], view: 'table' });
+  } finally { await extension.context.close(); await site.close(); }
+});
 
 test('получает заголовки удерживаемого потока до Stop и оставляет страницу читать тело после Stop', async ({}, info) => {
   const site = await localResponses();

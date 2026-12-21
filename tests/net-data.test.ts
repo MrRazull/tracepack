@@ -16,6 +16,16 @@ function netData(input: WireNetwork): Record<string, unknown> {
 }
 
 describe('network evidence', () => {
+  it('сохраняет повторные параметры urlencoded в порядке отправки', () => {
+    const records = networkRecords(packet({ method: 'POST', request: textBody(
+      'filter=all&view=table&filter=recent&empty=&filter=all', 'application/x-www-form-urlencoded',
+    ) }));
+    expect(records[0]?.data.req_shape).toEqual(['filter[]', 'view', 'empty']);
+    const request = records[0]?.values?.find(({ path }) => path.join('/') === 'body_values/req');
+    expect(JSON.parse(request!.raw)).toEqual({ filter: ['all', 'recent', 'all'], view: 'table', empty: '' });
+    expect(records.some(({ type }) => type === 'dropped')).toBe(false);
+  });
+
   it('сохраняет только полученные статус и безопасные заголовки при остановке наблюдения', () => {
     const headers = responseHeaders('Text/Plain; charset=utf-8; private=fixture', '125');
     expect(headers).toEqual({ 'content-type': 'text/plain', 'content-length': 125 });

@@ -119,7 +119,7 @@ function inspectBody(body: WireBody | null): BodyShape {
   let source: unknown = body.text;
   try {
     if (/json/i.test(body.type)) source = JSON.parse(body.text) as unknown;
-    else if (/x-www-form-urlencoded/i.test(body.type)) source = Object.fromEntries(new URLSearchParams(body.text));
+    else if (/x-www-form-urlencoded/i.test(body.type)) source = formFields(body.text);
   } catch {
     // Сохраняем прежний маркер partial и различаем ошибку разбора и усечение в статусе.
     result.truncated = !observedEmpty;
@@ -128,6 +128,16 @@ function inspectBody(body: WireBody | null): BodyShape {
   }
 
   return inspectValue(source, /json/i.test(body.type), observedEmpty, result);
+}
+
+function formFields(text: string): Record<string, string | string[]> {
+  const fields = new Map<string, string | string[]>();
+  for (const [name, value] of new URLSearchParams(text)) {
+    const previous = fields.get(name);
+    if (Array.isArray(previous)) previous.push(value);
+    else fields.set(name, previous === undefined ? value : [previous, value]);
+  }
+  return Object.fromEntries(fields);
 }
 
 function inspectValue(source: unknown, json: boolean, observedEmpty: boolean, result: BodyShape): BodyShape {
