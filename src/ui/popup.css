@@ -104,6 +104,11 @@ details[open] > summary + * { margin-top: 12px }
 #new-entry > summary[hidden] + form { margin-top: 0 }
 #private { padding-top: 10px; border-top: 1px solid var(--line) }
 #private summary, #settings summary { font-size: .93rem; color: var(--muted); font-weight: 550 }
+#field-texts { list-style: none; padding: 0; margin: 0; max-height: 17rem; overflow: auto }
+#field-texts li { padding: .5rem .3rem; border-block-end: 1px solid var(--line); overflow-wrap: anywhere }
+#field-texts .check { align-items: flex-start }
+#field-texts pre { margin: .4rem 0 0; padding: .5rem; border-radius: 6px; background: var(--soft);
+  color: var(--ink); font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 8rem; overflow: auto }
 #settings { padding: 0 5px 12px }
 #settings[open] { padding-bottom: 16px }
 .clock {

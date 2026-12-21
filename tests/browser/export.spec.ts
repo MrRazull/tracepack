@@ -7,6 +7,8 @@ import type { ExtensionFixture } from '../fixtures/browser/extension.js';
 import { startFixtureServer } from '../fixtures/browser/server.js';
 import { readZip } from '../fixtures/zip.js';
 import type { EventDraft, TraceEvent } from '../../src/schema/events.js';
+import { isValueRef } from '../../src/schema/events.js';
+import type { FieldTextChoices } from '../../src/capture/protocol.js';
 
 async function downloaded(extension: ExtensionFixture, id: number, downloadRoot: string): Promise<Map<string, Buffer>> {
   const locate = () => extension.page.evaluate(async (itemId) => {
@@ -65,6 +67,114 @@ test('скачивает ZIP, раскрывает выбранное значе
     await expect(extension.control('export', { ...standard, reference: pii!.ref, disclose: true })).rejects.toThrow('недоступно');
     const after = await extension.control<TraceEvent[]>('inspect', { session });
     expect(after).toContainEqual(expect.objectContaining({ type: 'dropped', data: { count: removed, kind: 'vault.raw.purged' } }));
+  } finally { await extension.context.close(); await site.close(); }
+});
+
+test('выбирает точный итоговый текст полей в popup и сохраняет его отдельно от обычного ZIP', async ({}, info) => {
+  test.setTimeout(75_000);
+  const site = await startFixtureServer();
+  const extension = await loadTracepack(info);
+  try {
+    const url = site.baseURL + '/fixture-field-text.html';
+    const page = await extension.context.newPage();
+    await page.route(url, (route) => route.fulfill({ contentType: 'text/html; charset=utf-8', body: `<!doctype html>
+      <label for="memo">Заметка</label><textarea id="memo"></textarea>
+      <div id="editor" aria-label="Редактор" contenteditable="true"></div><button id="neighbor">Дальше</button>
+      <input id="email" type="email" aria-label="Почта"><input id="password" type="password" aria-label="Пароль">
+      <input id="private-note" aria-label="Черновик"><textarea id="long" aria-label="Длинный текст"></textarea>` }));
+    await page.goto(url);
+    const { session } = await extension.control<{ session: string }>('start', { tabId: await extension.tabId(url) });
+    const memo = page.locator('#memo');
+    const text = 'a note \nТочная строка для отчёта';
+    const editorMarker = 'TRACEPACK-EDITOR-TEXT-MARKER';
+    const editorText = editorMarker + '\nВторая строка';
+    const address = 'fictional@example.invalid';
+    const password = 'TRACEPACK-NEVER-RETAIN-PASSWORD';
+    const assigned = 'API key: local-demo-marker';
+    await memo.pressSequentially('a note x');
+    await memo.press('Backspace');
+    await page.keyboard.insertText('\nТочная строка для отчёта');
+    await page.locator('#editor').fill(editorMarker);
+    await page.locator('#editor').press('Enter');
+    await page.keyboard.insertText('Вторая строка');
+    await page.locator('#neighbor').click();
+    await page.locator('#email').fill(address);
+    await page.locator('#password').fill(password);
+    await page.locator('#private-note').fill(assigned);
+    await page.locator('#long').fill('x'.repeat(16_500));
+    await extension.control('stop');
+
+    const plain = { sessions: [session], saveAs: false };
+    const getArchive = async (data: Record<string, unknown> = {}) => {
+      const { id } = await extension.control<{ id: number }>('export', { ...plain, ...data });
+      return downloaded(extension, id, info.outputPath('downloads'));
+    };
+    const options = await extension.control<FieldTextChoices>('field-texts', { session });
+    const memoOptions = options.fields.filter(({ field }) => field === 'Заметка');
+    expect(memoOptions).toMatchObject([{ field: 'Заметка', status: 'available', len: text.length }]);
+    expect(options.fields).toContainEqual(expect.objectContaining({ field: 'Длинный текст', status: 'truncated' }));
+    expect(options.fields).toContainEqual(expect.objectContaining({ field: 'Почта', status: 'protected' }));
+    expect(options.fields).toContainEqual(expect.objectContaining({ field: 'Пароль', status: 'protected' }));
+    const memoRef = memoOptions[0]!.ref!;
+    const editorRef = options.fields.find(({ field }) => field === 'Редактор')!.ref!;
+    expect(options.fields).toContainEqual(expect.objectContaining({ field: 'Черновик', status: 'protected' }));
+    const events = await extension.control<TraceEvent[]>('inspect', { session });
+    const privateValue = events.find((event) => event.type === 'input' && isValueRef(event.data.value)
+      && event.data.value.class === 'secret' && event.data.value.len === assigned.length)?.data.value;
+    if (!isValueRef(privateValue) || !privateValue.raw_ref) throw new Error('В фикстуре отсутствует защищённая ссылка.');
+    const rejectedRef = privateValue.raw_ref;
+    await expect(extension.control('export', { ...plain, fieldReferences: [memoRef] })).rejects.toThrow('подтверждение');
+    await expect(extension.control('field-preview', { session, reference: rejectedRef })).rejects.toThrow('скрыто');
+    await expect(extension.control('export', { ...plain, fieldReferences: [memoRef, rejectedRef], disclose: true })).rejects.toThrow('скрыто');
+    await expect(extension.control('export', { ...plain, reference: rejectedRef, disclose: true })).rejects.toThrow('скрыто');
+    expect((await extension.control<{ ref: string }[]>('references', { session })).some(({ ref }) => ref === rejectedRef)).toBe(false);
+    expect((await extension.control<TraceEvent[]>('inspect', { session })).some((event) => event.type === 'export.reveal')).toBe(false);
+    expect(events.some((event) => event.type === 'key' && event.data.printable === true && event.data.code === '')).toBe(true);
+    for (const raw of [editorMarker, password, assigned, address, text]) expect(JSON.stringify(events)).not.toContain(raw);
+
+    const extra = await getArchive();
+    expect(extra.has('disclosure.json')).toBe(false);
+    const values = JSON.parse(extra.get('values.json')!.toString());
+    expect(values.inputs).toContainEqual(expect.objectContaining({ field: 'Заметка', class: 'plain', len: text.length }));
+    const popup = await extension.context.newPage();
+    await popup.setViewportSize({ width: 320, height: 640 });
+    await popup.goto(new URL('popup.html', extension.page.url()).href);
+    await popup.locator('#private summary').click();
+    const memoRow = popup.locator('#field-texts li').filter({ hasText: 'Заметка' });
+    const editorRow = popup.locator('#field-texts li').filter({ hasText: 'Редактор' });
+    await expect(memoRow.locator('pre')).toBeHidden();
+    await memoRow.getByRole('button', { name: /Посмотреть текст/ }).click();
+    await expect(memoRow.locator('pre')).toHaveJSProperty('textContent', text);
+    await memoRow.getByRole('button', { name: /Скрыть текст/ }).click();
+    await expect(memoRow.locator('pre')).toHaveText('');
+    await memoRow.getByRole('checkbox').check();
+    await editorRow.getByRole('checkbox').check();
+    await expect(popup.locator('#export-fields')).toHaveText('Скачать ZIP с текстом (2)');
+    expect(await popup.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+    await popup.screenshot({ path: info.outputPath('field-text-popup.png'), fullPage: true });
+    popup.once('dialog', (dialog) => dialog.dismiss());
+    await popup.locator('#export-fields').click();
+    expect((await extension.control<TraceEvent[]>('inspect', { session })).some((event) => event.type === 'export.reveal')).toBe(false);
+    popup.once('dialog', (dialog) => dialog.accept());
+    await popup.locator('#export-fields').click();
+    await expect(popup.locator('#message')).toHaveText(/байт.*С раскрытием/, { timeout: 15_000 });
+    const item = await extension.page.evaluate(async () => (await chrome.downloads.search({})).sort((a, b) => b.id - a.id)[0]);
+    const disclosed = await downloaded(extension, item!.id, info.outputPath('downloads'));
+    const disclosure = JSON.parse(disclosed.get('disclosure.json')!.toString());
+    expect(disclosure.inputs.map(({ raw }: { raw: string }) => raw)).toEqual([text, editorText]);
+    expect(disclosure.inputs.every(({ step, value }: { step: string; value: string }) => step && values.inputs.some((entry: { value: string }) => entry.value === value))).toBe(true);
+    const audit = disclosed.get('export.log')!.toString();
+    expect(audit.trim().split('\n')).toHaveLength(2);
+    expect(audit).not.toContain(editorText);
+    const repeat = await getArchive({ fieldReferences: [editorRef, memoRef], disclose: true });
+    expect(repeat).toEqual(disclosed);
+    const standard = await getArchive();
+    expect(standard).toEqual(extra);
+    expect([...standard.values()].join('\n')).not.toContain(editorMarker);
+    await extension.control('purge', { session });
+    const after = await extension.control<FieldTextChoices>('field-texts', { session });
+    expect(after.fields).toContainEqual(expect.objectContaining({ field: 'Заметка', status: 'unavailable' }));
+    await expect(extension.control('field-preview', { session, reference: memoRef })).rejects.toThrow('недоступен');
   } finally { await extension.context.close(); await site.close(); }
 });
 

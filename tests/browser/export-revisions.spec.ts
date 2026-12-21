@@ -8,6 +8,7 @@ import { loadTracepack } from '../fixtures/browser/extension.js';
 import { readZip } from '../fixtures/zip.js';
 import type { EventDraft, JsonObject, TraceEvent } from '../../src/schema/events.js';
 import type { ExportSnapshot } from '../../src/export/revisions.js';
+import { RULES_VERSION } from '../../src/derive/bundle.js';
 
 async function seed(page: Page, targetBytes: number, process?: string) {
   return page.evaluate(async ({ targetBytes, previous }) => {
@@ -74,7 +75,7 @@ test('popup закрепляет версию, показывает поздне
     await expect(popup.locator('#revision')).toHaveValue(String(first.through));
     await expect(popup.locator('#revision option:checked')).toContainText('неполная запись');
     await expect(popup.locator('#stop-detail')).toContainText('До остановки сохранено событий · 2');
-    await expect(popup.locator('#runtime')).toContainText('правила 7');
+    await expect(popup.locator('#runtime')).toContainText('правила ' + RULES_VERSION);
     const [initial] = await clickArchive(popup, info);
     const head = await popup.evaluate(async ({ session, process }) => {
       const { openTracepackCore, uuidv7 } = await import(chrome.runtime.getURL('core.js')) as typeof import('../../src/core/index.js');
@@ -155,7 +156,7 @@ test('popup требует перезагрузить несовпадающий
         await expect(popup.locator('#reconnect')).toBeEnabled();
       } else {
         await expect(details).toContainText('Перезагрузите Tracepack');
-        await expect(details).toContainText('Ожидаемые правила 7');
+        await expect(details).toContainText('Ожидаемые правила ' + RULES_VERSION);
       }
       await expect(popup.locator('#start')).toBeDisabled();
       await popup.close();

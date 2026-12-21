@@ -7,7 +7,7 @@ import type { TraceEvent } from '../schema/events.js';
 import { checkDelivery, drawDelivery, saveArchive } from './downloads.js';
 import {
   changeVersion, historyUI as history, loadReferences, refreshHistory, selectAttempt, selectComparison,
-  searchHistory, selectedAttempt, setHistoryDisabled, showEarlier,
+  searchHistory, selectedAttempt, selectedFieldRefs, setHistoryDisabled, showEarlier,
 } from './history.js';
 import { announce, byId, clearNotice, hint, request, setText } from './view.js';
 
@@ -278,6 +278,19 @@ history.compareRevision.addEventListener('change', () => { changeVersion(true); 
 history.private.addEventListener('toggle', () => { void loadReferences(); });
 history.reference.addEventListener('change', render);
 history.save.addEventListener('click', () => { void perform(byId('export-actions'), () => saveArchive(), history.save, false); });
+history.exportFields.addEventListener('click', () => {
+  const references = selectedFieldRefs();
+  const scope = [history.session, history.revision, history.compare, history.compareRevision];
+  const values = scope.map((control) => control.value);
+  if (!references.length || !window.confirm('Добавить выбранный текст полей в ZIP? Полей · ' + references.length
+    + '. Попытка ' + selectedAttempt()?.take + ', до события №' + history.revision.value
+    + '. В архив попадёт точный текст' + (history.compare.value ? ' основной попытки' : '')
+    + '. Разрешение будет записано в журнал.')) return;
+  void perform(history.exportFields, async () => {
+    if (scope.some((control, index) => control.value !== values[index])) throw new Error('Версия экспорта изменилась. Выберите поля заново.');
+    await saveArchive(references);
+  }, history.exportFields, false);
+});
 history.reveal.addEventListener('click', () => {
   const reference = history.reference.value;
   const take = selectedAttempt()?.take;

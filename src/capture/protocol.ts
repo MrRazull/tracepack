@@ -19,6 +19,21 @@ export interface HistorySnapshot extends ExportSnapshot {
   issues?: string[];
 }
 
+export interface FieldTextChoice {
+  number: number;
+  field: string;
+  len: number;
+  origin: string;
+  host?: string;
+  status: 'available' | 'unavailable' | 'protected' | 'truncated' | 'empty';
+  ref?: string;
+}
+
+export interface FieldTextChoices {
+  fields: FieldTextChoice[];
+  total: number;
+}
+
 export const CAPTURE_CHANNEL = 'tracepack.capture';
 export const CONTROL_CHANNEL = 'tracepack.control';
 export const NET_CONTROL = '__tracepack_capture_control_v1';

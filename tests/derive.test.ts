@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { derive, deriveDownload } from '../src/derive/bundle.js';
 import { byteSize } from '../src/derive/json.js';
@@ -21,6 +22,78 @@ describe('Детерминированный бандл', () => {
     expect(Object.keys(first.files)).toEqual(['manifest.json', 'recipe.md', 'steps.json', 'api.json', 'values.json', 'verify.json', 'repair.schema.json']);
     expect(derive(log.slice().reverse(), 2).files).toEqual(first.files);
     expect(derive(log, 2).files).toEqual(first.files);
+  });
+
+  it.each([
+    ['clipboard-tabs', '067ce49838b3a640d3382503de443ca8627b184a8c0f89dd72c4cc49f565b8a0'],
+    ['spa-api-form', '14bc18d76a63029adb4f9b26493d8b0e0f7b2ca48c13f539056334f7b27bd2da'],
+    ['dashboard-filters', '4dbfbc779d6da83aa6c75ea9d2501d69ae035753c9c4e66dacc6f0f85770585b'],
+  ])('для %s воспроизводит правила 7 из выпуска 0.1.6', (name, expected) => {
+    expect(createHash('sha256').update(JSON.stringify(derive(trace(name), 7).files)).digest('hex')).toBe(expected);
+  });
+
+  it('выводит итоговый параметр после пробела и удаления в правилах 8', () => {
+    const example = trace('spa-api-form').find((event) => event.type === 'input')!;
+    const element = example.data.element!;
+    const value = example.data.value as JsonObject;
+    const event = (type: string, data: JsonObject): TraceEvent => ({ ...example, type, id: nextId(), data: { element, ...data } });
+    const first = event('input', { value, inputType: 'insertText' });
+    const space = event('key', { key: 'Unidentified', code: 'Space' });
+    const second = event('input', { value, inputType: 'insertText' });
+    const deleteKey = event('key', { key: 'Backspace', code: 'Backspace', ctrl: true });
+    const final = event('input', { value: { ...value, len: 0 }, inputType: 'deleteWordBackward' });
+    const enter = event('key', { key: 'Enter', code: 'Enter' });
+    const click = event('click', {});
+    const confirmation = event('effect.confirm', { event: final.id, confirmed: true });
+    const log = [first, space, second, deleteKey, final, enter, click, confirmation].map((item, seq) => ({ ...item, seq, ts: seq * 10 }));
+    const bundle = derive(log, 8);
+    const old = JSON.parse(derive(log, 7).files['steps.json']!);
+    const current = JSON.parse(bundle.files['steps.json']!);
+    expect(old.steps).toHaveLength(7);
+    expect(current.steps).toHaveLength(3);
+    expect(current.steps[0]).toMatchObject({ observations: [first.id, space.id, second.id, deleteKey.id, final.id],
+      value: final.id + '#/value', confirmations: [confirmation.id] });
+    expect(current.steps.map((item: { id: string }) => item.id)).toEqual([first.id, enter.id, click.id]);
+    expect(current.evidence).toEqual(log);
+    expect(JSON.parse(bundle.files['values.json']!).inputs).toEqual([expect.objectContaining({ id: 'input_1', step: first.id,
+      value: final.id + '#/value', len: 0 })]);
+    expect(bundle.files['recipe.md']).toContain('Нажмите клавишу «Enter»');
+    expect(bundle.archive).toEqual(derive(log.slice().reverse(), 8).archive);
+  });
+
+  it('отделяет значение буфера от наблюдавшегося результата вставки в поле', () => {
+    const example = trace('spa-api-form').find((event) => event.type === 'input')!;
+    const value = example.data.value as JsonObject;
+    const origin = { kind: 'clipboard', from: { tab: 4, event: nextId(), el_fp: 'sha1:' + 'a'.repeat(40) } };
+    const pasted = { ...example, id: nextId(), type: 'clipboard.paste', data: { ...example.data, value: { ...value, origin, len: 12 } } };
+    const after = { ...example, id: nextId(), seq: example.seq + 1, ts: example.ts + 1,
+      data: { ...example.data, value: { ...value, origin, len: 20 } } };
+    expect(JSON.parse(derive([pasted]).files['values.json']!).inputs).toEqual([]);
+    const result = derive([pasted, after]);
+    expect(JSON.parse(result.files['steps.json']!).steps[0]).toMatchObject({ operation: 'clipboard.paste', observations: [pasted.id, after.id] });
+    expect(JSON.parse(result.files['values.json']!).inputs).toMatchObject([{ value: after.id + '#/value', origin, len: 20 }]);
+    const canceled = derive([example, { ...pasted, ts: example.ts + 1, seq: example.seq + 1 }]);
+    expect(JSON.parse(canceled.files['steps.json']!).steps).toHaveLength(2);
+    expect(JSON.parse(canceled.files['values.json']!).inputs).toMatchObject([{ value: example.id + '#/value' }]);
+  });
+
+  it('сохраняет связи печатной клавиши с сетью, состоянием и подтверждением после объединения ввода', () => {
+    const fixture = trace('spa-api-form');
+    const input = { ...fixture.find((event) => event.type === 'input')!, ts: 100, seq: 1 };
+    const key = { ...input, type: 'key', id: nextId(), ts: 110, seq: 2,
+      data: { element: input.data.element!, key: '[character]', code: '', printable: true } };
+    const final = { ...input, id: nextId(), ts: 120, seq: 3 };
+    const state = { ...input, id: nextId(), ts: 150, seq: 4, type: 'state',
+      data: { ...fixture.find((event) => event.type === 'state')!.data, step: key.id } };
+    const request = { ...input, id: nextId(), ts: 180, seq: 5, type: 'net',
+      data: { ...fixture.find((event) => event.type === 'net')!.data, started_at: 115, method: 'POST', initiator: { event: key.id, window_ms: 1200 } } };
+    const confirmed = { ...input, id: nextId(), ts: 200, seq: 6, type: 'effect.confirm', data: { event: request.id, confirmed: true } };
+    const bundle = derive([input, key, final, state, request, confirmed]);
+    expect(JSON.parse(bundle.files['steps.json']!).steps).toMatchObject([{ id: input.id, effect: 'mutating',
+      observations: [input.id, key.id, final.id], confirmations: [confirmed.id] }]);
+    expect(JSON.parse(bundle.files['api.json']!).requests).toMatchObject([{ steps: [input.id] }]);
+    expect(JSON.parse(bundle.files['verify.json']!)).toMatchObject({ checks: [{ step: input.id, state: state.id }],
+      outcomes: [{ step: input.id, responses: [{ event: request.id }], confirmations: [confirmed.id] }] });
   });
 
   it('сохраняет неизвестные поля v1 при смене версии правил', () => {

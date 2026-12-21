@@ -1,17 +1,19 @@
 import { CAPTURE_LIMITS } from '../core/budget.js';
 import { uuidv7 } from '../core/ids.js';
 import type { EventLog } from '../core/log.js';
+import { classifyValue, type ValueContext } from '../core/privacy.js';
+import { MAX_VALUE_BYTES } from '../capture/dom/shared.js';
 import { allowsCapture } from '../capture/privacy.js';
-import type { ControlMessage } from '../capture/protocol.js';
-import { deriveDownload, exportAudit, RULES_VERSION } from '../derive/bundle.js';
-import type { Disclosure, DownloadContext } from '../derive/bundle.js';
+import type { ControlMessage, FieldTextChoice, FieldTextChoices } from '../capture/protocol.js';
+import { deriveDownload, exportAudit, listRecordedInputs, RULES_VERSION } from '../derive/bundle.js';
+import type { Disclosure, DownloadContext, RecordedInput } from '../derive/bundle.js';
 import { byteSize, stableJson } from '../derive/json.js';
 import { redactEvent } from '../derive/redact.js';
 import { journalParts } from '../export/parts.js';
 import { latestRevision, PAGE_SIZE, resolveRevision, revisionHistory, revisionPages } from '../export/revisions.js';
 import type { ExportSnapshot } from '../export/revisions.js';
 import { toBase64, ZipSizeError, zipFiles } from '../export/zip.js';
-import { isUuidV7, isValueRef } from '../schema/events.js';
+import { isElementFingerprint, isUuidV7, isValueRef } from '../schema/events.js';
 import type { JsonObject, JsonValue, TraceEvent, ValueRef } from '../schema/events.js';
 import { deliver } from './delivery.js';
 import type { ExportResult } from './delivery.js';
@@ -19,6 +21,14 @@ import { core, current, draft, serial } from './recording.js';
 import { lastRoute } from './routes.js';
 
 export type { ExportResult } from './delivery.js';
+
+const MAX_FIELD_TEXTS = 200;
+
+interface RevealTarget {
+  event: TraceEvent;
+  value: ValueRef;
+  path: string;
+}
 
 export async function readEntries(session: string, maxBytes = 10_000_000): Promise<TraceEvent[]> {
   const { log } = await core();
@@ -56,8 +66,8 @@ export async function exportRevisions(session: string): Promise<ExportSnapshot[]
   return stop ? revisionHistory(log, stop) : [];
 }
 
-function values(events: readonly TraceEvent[]): { event: TraceEvent; value: ValueRef; path: string }[] {
-  const results: { event: TraceEvent; value: ValueRef; path: string }[] = [];
+function values(events: readonly TraceEvent[]): RevealTarget[] {
+  const results: RevealTarget[] = [];
   for (const event of events) {
     const visit = (value: JsonValue, path: string): void => {
       if (isValueRef(value)) {
@@ -81,7 +91,7 @@ export async function discloseOptions(session: string, requested?: unknown): Pro
   for (let end = through; end > 0 && result.length < 200;) {
     const after = Math.max(0, end - PAGE_SIZE);
     const page = await log.readSession(session, { afterSeq: after, limit: end - after });
-    const candidates = values([...page].reverse());
+    const candidates = values([...page].reverse()).filter(canRevealIndividually);
     const present = await vault.availableRefs(session, candidates.map(({ value }) => value.raw_ref!));
     for (const { event, value, path } of candidates) {
       const ref = value.raw_ref!;
@@ -130,40 +140,164 @@ async function compactLog(log: EventLog, revisions: readonly ExportSnapshot[]): 
   return events;
 }
 
-async function reveal(log: EventLog, revisions: readonly ExportSnapshot[], reference: string): Promise<Disclosure> {
-  const snapshots = Object.fromEntries(revisions.map(({ session, through }) => [session, through]));
+function isVaultRef(value: unknown): value is string {
+  return typeof value === 'string' && value.startsWith('vault:') && isUuidV7(value.slice(6));
+}
+
+function fieldContext(input: RecordedInput): ValueContext {
+  const element = input.event.data.element;
+  const attrs = isElementFingerprint(element) ? element.attrs : {};
+  return { surface: 'field', name: [attrs.name, attrs.id, attrs['aria-label'], attrs.placeholder, input.field].filter(Boolean).join(' '),
+    ...(attrs.type ? { inputType: attrs.type } : {}) };
+}
+
+const sensitiveFieldLabel = /(?:^|[^\p{L}\p{N}])(?:пароль|токен|секрет|почта|телефон|паспорт|фамилия|фио|адрес|код подтверждения)(?=$|[^\p{L}\p{N}])/iu;
+
+function inputStatus(input: RecordedInput): FieldTextChoice['status'] {
+  if (input.event.data.value_truncated === true) return 'truncated';
+  const context = fieldContext(input);
+  if (input.value.class !== 'plain' || input.event.data.privacy !== undefined || sensitiveFieldLabel.test(context.name ?? '')
+    || classifyValue('', context).class !== 'plain') return 'protected';
+  if (input.value.len === 0) return 'empty';
+  return isVaultRef(input.value.raw_ref) ? 'available' : 'unavailable';
+}
+
+function inputHost(event: TraceEvent): string | undefined {
+  const url = event.data.location;
+  if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return undefined;
+  try { return new URL(url).hostname || undefined; }
+  catch { return undefined; }
+}
+
+async function selectedInputRevision(log: EventLog, session: string, requested: unknown): Promise<ExportSnapshot> {
+  const [stop] = await log.recent(session, 1, 'session.stop');
+  if (!stop) throw new Error('Перед просмотром завершите запись.');
+  return resolveRevision(log, stop, requested);
+}
+
+async function readInputs(log: EventLog, revision: ExportSnapshot): Promise<RecordedInput[]> {
+  const events = await compactLog(log, [revision]);
+  if (!events) throw new Error('Запись слишком велика для просмотра полей. Доступен экспорт журнала.');
+  return listRecordedInputs(events);
+}
+
+export async function fieldTextOptions(session: string, requested: unknown): Promise<FieldTextChoices> {
+  const { log, vault } = await core();
+  const revision = await selectedInputRevision(log, session, requested);
+  const inputs = await readInputs(log, revision);
+  const choices = inputs.slice(0, MAX_FIELD_TEXTS).map((input) => ({ input, status: inputStatus(input) }));
+  const refs = await vault.availableRefs(session, choices.flatMap(({ input, status }) => status === 'available' ? [input.value.raw_ref!] : []));
+  const fields: FieldTextChoice[] = choices.map(({ input, status }) => {
+    const ref = input.value.raw_ref;
+    const host = inputHost(input.event);
+    return { number: input.number, field: input.field, len: input.value.len,
+      origin: input.value.origin.kind, ...(host ? { host } : {}),
+      ...(status === 'available' ? (refs.has(ref!) ? { status, ref: ref! } : { status: 'unavailable' }) : { status }) };
+  });
+  return { fields, total: inputs.length };
+}
+
+async function readFieldText(input: RecordedInput): Promise<string> {
+  if (inputStatus(input) !== 'available') throw new Error('Поле скрыто или исходный текст недоступен.');
+  const { vault } = await core();
+  const ref = input.value.raw_ref!;
+  if (!await vault.hasRaw(input.event.session, ref)) throw new Error('Исходный текст поля недоступен.');
+  const raw = await vault.readRaw(ref);
+  if (raw === null || raw.length !== input.value.len) throw new Error('Исходный текст поля недоступен.');
+  if (input.event.data.value_truncated !== false && byteSize(raw) >= MAX_VALUE_BYTES - 3) {
+    throw new Error('Старое значение могло быть усечено. Запишите это поле заново.');
+  }
+  if (classifyValue(raw, fieldContext(input)).class !== 'plain') {
+    throw new Error('Текст содержит чувствительное значение.');
+  }
+  return raw;
+}
+
+export async function previewFieldText(session: string, requested: unknown, reference: unknown): Promise<string> {
+  if (!isVaultRef(reference)) throw new Error('Выберите текст поля.');
+  const { log } = await core();
+  const inputs = await readInputs(log, await selectedInputRevision(log, session, requested));
+  const input = inputs.find(({ value }) => value.raw_ref === reference);
+  if (!input) throw new Error('Значение поля отсутствует в выбранной версии.');
+  return serial(() => readFieldText(input));
+}
+
+async function revealReceipts(log: EventLog, revisions: readonly ExportSnapshot[], targets: readonly RevealTarget[]): Promise<TraceEvent[]> {
+  const session = targets[0]!.event.session;
+  const through = revisions.find((item) => item.session === session)!.through;
+  const snapshots = Object.fromEntries(revisions.map((revision) => [revision.session, revision.through]));
   const selection = stableJson(snapshots);
-  for (const { session, through } of revisions) {
-    for await (const page of revisionPages(log, session, through)) {
-      const target = values(page).find(({ value }) => value.raw_ref === reference);
-      if (!target) continue;
-      return serial(async () => {
-        const { vault } = await core();
-        if (!await vault.hasRaw(session, reference)) throw new Error('Сырое значение недоступно.');
-        const raw = await vault.readRaw(reference);
-        if (raw === null) throw new Error('Сырое значение недоступно.');
-        const { event, value, path } = target;
-        const { process, take, tab, window, frame, nav, surface } = event;
-        // Каждое подтверждение попадает в журнал. В ZIP закреплена первая квитанция этого раскрытия и версии.
-        let original: TraceEvent | undefined;
-        let after = through;
-        while (!original) {
-          const grants = await log.readSession(session, { afterSeq: after, type: 'export.reveal', limit: PAGE_SIZE, maxBytes: 512_000 });
-          if (!grants.length) break;
-          original = grants.find(({ data }) => data.reference === reference && data.event === event.id
-            && data.snapshots !== undefined && stableJson(data.snapshots) === selection);
-          after = grants.at(-1)!.seq;
-        }
-        const grant = { v: 1, session, process, take, tab, window, frame, nav, surface, id: uuidv7(), ts: Date.now(), type: 'export.reveal',
-          data: { reference, event: event.id, path, class: value.class, through, snapshots,
-            ...(original ? { original_receipt: original.id } : {}) }, dropped: null };
-        const [receipt] = await log.append([{ event: grant }]);
-        if (!receipt) throw new Error('Журнал раскрытия недоступен.');
-        return { receipt: original ?? { ...grant, seq: receipt.seq }, file: stableJson({ reference, event: event.id, path, raw }) };
-      });
+  const eventsByRef = new Map(targets.map(({ event, value }) => [value.raw_ref!, event.id]));
+  const originals = new Map<string, TraceEvent>();
+  let after = through;
+  while (originals.size < eventsByRef.size) {
+    const grants = await log.readSession(session, { afterSeq: after, type: 'export.reveal', limit: PAGE_SIZE, maxBytes: 512_000 });
+    if (!grants.length) break;
+    for (const grant of grants) {
+      const { reference, event, snapshots: scope } = grant.data;
+      if (typeof reference === 'string' && !originals.has(reference) && eventsByRef.get(reference) === event
+        && scope !== undefined && stableJson(scope) === selection) originals.set(reference, grant);
     }
+    after = grants.at(-1)!.seq;
+  }
+  // Каждое подтверждение дописывается в журнал. Повторный ZIP ссылается на первые квитанции этой версии.
+  const grants = targets.map(({ event, value, path }) => {
+    const original = originals.get(value.raw_ref!);
+    const { process, take, tab, window, frame, nav, surface } = event;
+    return { v: 1 as const, session, process, take, tab, window, frame, nav, surface, id: uuidv7(), ts: Date.now(), type: 'export.reveal',
+      data: { reference: value.raw_ref, event: event.id, path, class: value.class, through, snapshots,
+        ...(original ? { original_receipt: original.id } : {}) }, dropped: null };
+  });
+  const receipts = await log.append(grants.map((event) => ({ event })));
+  if (receipts.length !== grants.length) throw new Error('Журнал раскрытия недоступен.');
+  return grants.map((grant, index) => originals.get(grant.data.reference!) ?? { ...grant, seq: receipts[index]!.seq });
+}
+
+function isScreenshot(target: RevealTarget): boolean {
+  return target.event.type === 'capture.screenshot' && target.path === '/image' && target.event.data.mime === 'image/webp';
+}
+
+function canRevealIndividually(target: RevealTarget): boolean {
+  return target.value.class !== 'secret' || isScreenshot(target);
+}
+
+async function reveal(log: EventLog, revisions: readonly ExportSnapshot[], primary: ExportSnapshot, reference: string): Promise<Disclosure> {
+  for await (const page of revisionPages(log, primary.session, primary.through)) {
+    const target = values(page).find(({ value }) => value.raw_ref === reference);
+    if (!target) continue;
+    return serial(async () => {
+      if (!canRevealIndividually(target)) throw new Error('Значение скрыто правилами приватности.');
+      const { vault } = await core();
+      if (!await vault.hasRaw(primary.session, reference)) throw new Error('Сырое значение недоступно.');
+      const raw = await vault.readRaw(reference);
+      if (raw === null) throw new Error('Сырое значение недоступно.');
+      const allowed = isScreenshot(target) ? raw.startsWith('data:image/webp;base64,') : classifyValue(raw).class !== 'secret';
+      if (!allowed) throw new Error('Значение скрыто правилами приватности.');
+      const receipts = await revealReceipts(log, revisions, [target]);
+      return { receipts, file: stableJson({ reference, event: target.event.id, path: target.path, raw }) };
+    });
   }
   throw new Error('Значение отсутствует в выбранных версиях попыток.');
+}
+
+async function revealFieldTexts(log: EventLog, revisions: readonly ExportSnapshot[], events: readonly TraceEvent[], primary: ExportSnapshot,
+  references: readonly string[]): Promise<Disclosure> {
+  const selected = new Set(references);
+  const inputs = listRecordedInputs(events.filter((event) => event.session === primary.session))
+    .filter(({ value }) => value.raw_ref !== null && selected.has(value.raw_ref));
+  if (inputs.length !== selected.size) throw new Error('Выберите итоговые значения полей основной попытки.');
+  return serial(async () => {
+    const fields = [];
+    for (const input of inputs) {
+      const raw = await readFieldText(input).catch((error: unknown) => {
+        const detail = error instanceof Error ? error.message : 'Исходный текст поля недоступен.';
+        throw new Error('Шаг ' + input.number + ' в основной попытке. ' + detail);
+      });
+      fields.push({ reference: input.value.raw_ref!, event: input.event.id, path: '/value', value: input.event.id + '#/value', step: input.step, raw });
+    }
+    const receipts = await revealReceipts(log, revisions, inputs.map(({ event, value }) => ({ event, value, path: '/value' })));
+    return { receipts, file: stableJson({ inputs: fields }) };
+  });
 }
 
 async function downloadParts(log: EventLog, context: DownloadContext,
@@ -191,15 +325,21 @@ export async function downloadBundle(message: ControlMessage): Promise<ExportRes
   const { log } = await core();
   const revisions = await selectedRevisions(log, message);
   const context: DownloadContext = { revisions };
+  const primary = revisions.find(({ session }) => session === (message.sessions as string[])[0])!;
   if (message.reference !== undefined) {
-    if (typeof message.reference !== 'string' || !message.reference.startsWith('vault:') || !isUuidV7(message.reference.slice(6))
-      || message.disclose !== true) {
+    if (!isVaultRef(message.reference) || message.disclose !== true || message.fieldReferences !== undefined) {
       throw new Error('Требуется явное подтверждение раскрытия.');
     }
-    context.disclosure = await reveal(log, revisions, message.reference);
+    context.disclosure = await reveal(log, revisions, primary, message.reference);
   }
   const events = await compactLog(log, revisions);
-  const primary = revisions.find(({ session }) => session === (message.sessions as string[])[0])!;
+  if (message.fieldReferences !== undefined) {
+    const refs = message.fieldReferences;
+    if (message.disclose !== true || !Array.isArray(refs) || !refs.length || refs.length > MAX_FIELD_TEXTS
+      || !refs.every(isVaultRef) || new Set(refs).size !== refs.length) throw new Error('Требуется явное подтверждение раскрытия выбранных полей.');
+    if (!events) throw new Error('Запись слишком велика для экспорта текста полей.');
+    context.disclosure = await revealFieldTexts(log, revisions, events, primary, refs);
+  }
   const comparison = revisions.find(({ session }) => session !== primary.session);
   const disclosed = context.disclosure !== undefined;
   if (events) {

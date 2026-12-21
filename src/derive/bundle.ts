@@ -10,8 +10,8 @@ import { repairSchema } from './repair.js';
 import { debuggerHar } from './har.js';
 import { correlatedNetworkAction, excludedNetwork, verifyOutcomes } from './outcomes.js';
 
-export const RULES_VERSION = 7;
-export type RulesVersion = 1 | 2 | 3 | 4 | 5 | 6 | 7;
+export const RULES_VERSION = 8;
+export type RulesVersion = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
 
 interface Step extends JsonObject {
   id: string;
@@ -63,7 +63,7 @@ class BundleBudgetError extends RangeError {
 
 export interface Disclosure {
   file: string;
-  receipt: TraceEvent;
+  receipts: readonly TraceEvent[];
 }
 
 export interface DownloadContext {
@@ -74,7 +74,7 @@ export interface DownloadContext {
 export function exportAudit(files: Record<string, string>, events: readonly TraceEvent[], disclosure?: Disclosure): void {
   const audit = events.filter((event) => event.type.startsWith('export.'));
   if (disclosure) {
-    audit.push(redactEvent(disclosure.receipt));
+    audit.push(...disclosure.receipts.map(redactEvent));
     files['disclosure.json'] = disclosure.file;
   }
   if (audit.length) files['export.log'] = audit.map((event) => stableJson({ event: event.id, ts: event.ts, type: event.type, data: event.data })).join('\n') + '\n';
@@ -155,28 +155,80 @@ function collectConfirmations(events: readonly TraceEvent[]): Map<string, string
   return grouped;
 }
 
-function createSteps(events: readonly TraceEvent[], byId: ReadonlyMap<string, TraceEvent>, confirms: ReadonlyMap<string, string[]>): Step[] {
+function printableKey(event: TraceEvent): boolean {
+  return event.type === 'key' && (event.data.printable === true || event.data.key === '[redacted]');
+}
+
+function sameInputField(a: TraceEvent, b: TraceEvent): boolean {
+  const first = a.data.element;
+  const second = b.data.element;
+  return a.session === b.session && a.window === b.window && a.tab === b.tab && a.frame === b.frame && a.nav === b.nav
+    && isElementFingerprint(first) && isElementFingerprint(second) && first.fp === second.fp;
+}
+
+function editingKeys(events: readonly TraceEvent[]): ReadonlySet<string> {
+  const result = new Set<string>();
+  let input: TraceEvent | undefined;
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]!;
+    if (event.type === 'input') {
+      input = event;
+      continue;
+    }
+    if (event.type !== 'key' || !input || input.ts - event.ts > 800 || !sameInputField(event, input)) {
+      input = undefined;
+      continue;
+    }
+    if (printableKey(event)) {
+      result.add(event.id);
+      continue;
+    }
+    const { key, code, ctrl, ctrlKey, meta, metaKey, alt, altKey } = event.data;
+    const inputType = input.data.inputType;
+    const backward = key === 'Backspace' && typeof inputType === 'string' && /^delete.*Backward$/.test(inputType);
+    const forward = key === 'Delete' && typeof inputType === 'string' && /^delete.*Forward$/.test(inputType);
+    const space = key === 'Unidentified' && code === 'Space' && !(ctrl || ctrlKey || meta || metaKey || alt || altKey);
+    const newline = key === 'Enter' && (inputType === 'insertParagraph' || inputType === 'insertLineBreak');
+    if (backward || forward || space || newline || key === 'Shift' || key === 'Control' || key === 'Process') result.add(event.id);
+    else input = undefined;
+  }
+  return result;
+}
+
+function createSteps(events: readonly TraceEvent[], byId: ReadonlyMap<string, TraceEvent>, confirms: ReadonlyMap<string, string[]>,
+  rules: RulesVersion): Step[] {
   const steps: Step[] = [];
+  const folded = rules >= 8 ? editingKeys(events) : new Set<string>();
+  let precedingKeys: string[] = [];
   let pending: Step | null = null;
   for (const event of events) {
     if (!Object.hasOwn(labels, event.type)) continue;
     const operation = event.type;
     // Итоговый ввод заменяет печатные клавиши в рецепте. Все исходные события остаются в evidence.
-    if (operation === 'key' && (event.data.printable === true || event.data.key === '[redacted]')) continue;
+    if (folded.has(event.id)) {
+      precedingKeys.push(event.id);
+      continue;
+    }
+    if (printableKey(event)) continue;
+    const observations = [...precedingKeys, event.id];
+    precedingKeys = [];
+    const confirmations = [...new Set(observations.flatMap((id) => confirms.get(id) ?? []))];
     const element = isElementFingerprint(event.data.element) ? event.data.element : null;
     const value = isValueRef(event.data.value) ? event.id + '#/value' : null;
     const canMerge = operation === 'input' || operation === 'clipboard.paste';
     const previousElement = pending?.subject ? byId.get(pending.subject)?.data.element : null;
     if (canMerge && element && isElementFingerprint(previousElement) && element.fp === previousElement.fp
-      && pending && pending.session === event.session && pending.frame === event.frame && pending.tab === event.tab && pending.nav === event.nav) {
-      pending.observations.push(event.id);
-      pending.value = value ?? pending.value;
+      && pending && pending.session === event.session && pending.frame === event.frame && pending.tab === event.tab && pending.nav === event.nav
+      && (rules < 8 || (pending.window === event.window && operation !== 'clipboard.paste'))) {
+      pending.observations.push(...observations);
+      pending.value = rules >= 8 ? value : value ?? pending.value;
       if (operation === 'clipboard.paste') pending.operation = operation;
+      if (rules >= 8) pending.confirmations = [...new Set([...pending.confirmations, ...confirmations])];
       continue;
     }
     const step: Step = { id: event.id, operation, session: event.session, take: event.take, tab: event.tab,
-      window: event.window, frame: event.frame, nav: event.nav, observations: [event.id], subject: element ? event.id : null,
-      value, effect: typeof event.data.effect === 'string' ? event.data.effect : 'unknown', confirmations: [...(confirms.get(event.id) ?? [])] };
+      window: event.window, frame: event.frame, nav: event.nav, observations, subject: element ? event.id : null,
+      value, effect: typeof event.data.effect === 'string' ? event.data.effect : 'unknown', confirmations };
     if (operation === 'submit') {
       const earlier = steps.at(-1);
       const preceding = earlier ? byId.get(earlier.id) : undefined;
@@ -187,6 +239,31 @@ function createSteps(events: readonly TraceEvent[], byId: ReadonlyMap<string, Tr
     pending = canMerge && element ? step : null;
   }
   return steps;
+}
+
+export interface RecordedInput {
+  step: string;
+  number: number;
+  field: string;
+  event: TraceEvent;
+  value: ValueRef;
+}
+
+function recordedInputs(steps: readonly Step[], events: ReadonlyMap<string, TraceEvent>): RecordedInput[] {
+  return steps.flatMap((step, index) => {
+    if (!step.value || (step.operation !== 'input' && step.operation !== 'clipboard.paste')) return [];
+    const event = events.get(step.value.split('#', 1)[0]!);
+    if (event?.type !== 'input' || !isValueRef(event.data.value) || !isElementFingerprint(event.data.element)) return [];
+    const { attrs, tag, name, text } = event.data.element;
+    const field = (name !== text ? name : null) || attrs['aria-label'] || attrs.placeholder || attrs.name || attrs.id || attrs.title || tag;
+    return [{ step: step.id, number: index + 1, field, event, value: event.data.value }];
+  });
+}
+
+export function listRecordedInputs(log: readonly TraceEvent[]): RecordedInput[] {
+  const events = ordered(log);
+  const byId = new Map(events.map((event) => [event.id, event]));
+  return recordedInputs(createSteps(stepOrder(events), byId, collectConfirmations(events), RULES_VERSION), byId);
 }
 
 function variations(steps: readonly Step[], events: ReadonlyMap<string, TraceEvent>, values: readonly ValueEntry[]): JsonObject[] {
@@ -305,7 +382,21 @@ function markObservedClipboardKeys(steps: readonly Step[], byId: ReadonlyMap<str
   }
 }
 
-function recipe(steps: readonly Step[], byId: ReadonlyMap<string, TraceEvent>, starts: readonly TraceEvent[], rules: RulesVersion): string {
+function keyDescription(event: TraceEvent): string {
+  const data = event.data;
+  const key = data.key === 'Unidentified' && data.code === 'Space' ? 'Пробел' : data.key;
+  const modifiers = [
+    (data.ctrl || data.ctrlKey) && key !== 'Control' ? 'Ctrl' : '',
+    (data.alt || data.altKey) && key !== 'Alt' ? 'Alt' : '',
+    (data.shift || data.shiftKey) && key !== 'Shift' ? 'Shift' : '',
+    (data.meta || data.metaKey) && key !== 'Meta' ? 'Meta' : '',
+    typeof key === 'string' ? key : '',
+  ];
+  return modifiers.filter(Boolean).join('+');
+}
+
+function recipe(steps: readonly Step[], byId: ReadonlyMap<string, TraceEvent>, starts: readonly TraceEvent[], rules: RulesVersion,
+  inputs: ReadonlyMap<string, RecordedInput>, incomplete: boolean): string {
   const lines = ['# Сценарий Tracepack', '', 'Файлы steps.json, values.json, verify.json и api.json связываются по идентификаторам.',
     'Для тестового хоста подставьте его origin, сохранив пути. Для значений без примера задайте входной параметр.',
     'Перед изменяющим шагом проверьте согласие на запуск. Поле triggered_by указывает на действие, уже вызвавшее отправку формы.',
@@ -316,16 +407,24 @@ function recipe(steps: readonly Step[], byId: ReadonlyMap<string, TraceEvent>, s
   if (rules >= 7 && steps.some((step) => step.operation === 'clipboard.paste')) {
     lines.push('Для переноса значения между вкладками найдите origin.from.event в values.json. Считайте значение из элемента источника и заполните им целевое поле. Для текстового поля используйте текущее значение поля.');
   }
+  if (inputs.size) {
+    lines.push('Итоговые значения полей перечислены в values.json в массиве inputs. Точный текст доступен в disclosure.json при явном выборе. Связывайте записи по полю value. Если источника или текста нет, запросите параметр.');
+  }
+  if (rules >= 8 && incomplete) lines.push('Полнота записи не подтверждена. Сведения о пропусках перечислены в manifest.json в разделе dropped.');
   let session = '';
   for (const [index, step] of steps.entries()) {
     if (step.session !== session) {
       session = step.session;
-      const goal = starts.find((start) => start.session === session)?.data.goal;
+      const start = starts.find((candidate) => candidate.session === session);
+      const goal = start?.data.goal;
       lines.push('', '## Попытка ' + step.take + (typeof goal === 'string' && goal ? ' · ' + markdown(goal) : ''), '');
+      if (rules >= 8 && typeof start?.data.url === 'string' && start.data.url) lines.push('Начальная страница «' + markdown(start.data.url) + '».', '');
     }
     const event = byId.get(step.id);
     const element = event?.data.element;
-    const subject = isElementFingerprint(element) ? element.name || element.text || element.path : event?.data.url ?? event?.data.key ?? event?.data.text;
+    const input = inputs.get(step.id);
+    const subject = input?.field ?? (rules >= 8 && step.operation === 'key' && event ? keyDescription(event)
+      : isElementFingerprint(element) ? element.name || element.text || element.path : event?.data.url ?? event?.data.key ?? event?.data.text);
     if (step.execution === 'observe') {
       const observed = step.action_ref ? byId.get(step.action_ref)?.type : undefined;
       const description = observed?.startsWith('clipboard.') ? 'Сочетание клавиш наблюдалось при переносе значения. Используйте связанный шаг.'
@@ -335,20 +434,22 @@ function recipe(steps: readonly Step[], byId: ReadonlyMap<string, TraceEvent>, s
       continue;
     }
     lines.push((index + 1) + '. ' + labels[step.operation] + (typeof subject === 'string' && subject ? ' «' + markdown(subject) + '»' : '')
+      + (input ? ' · параметр input_' + input.number : '')
       + (step.effect === 'mutating' ? (step.confirmations.length ? ' · изменение подтверждено при записи' : ' · требуется подтверждение') : ''));
   }
   return lines.join('\n') + '\n';
 }
 
 export function derive(log: readonly TraceEvent[], rulesVersion: RulesVersion = RULES_VERSION, context?: DownloadContext): TraceBundle {
-  if (![1, 2, 3, 4, 5, 6, 7].includes(rulesVersion)) {
+  if (![1, 2, 3, 4, 5, 6, 7, 8].includes(rulesVersion)) {
     throw new RangeError('Неизвестная версия правил Tracepack.');
   }
   const allEvents = ordered(log);
   const events = allEvents.filter((event) => !['scroll', 'mousemove', 'pointermove'].includes(event.type));
   const byId = new Map(events.map((event) => [event.id, event]));
   const confirms = collectConfirmations(events);
-  const steps = createSteps(rulesVersion >= 3 ? stepOrder(events) : events, byId, confirms);
+  const steps = createSteps(rulesVersion >= 3 ? stepOrder(events) : events, byId, confirms, rulesVersion);
+  const inputs = rulesVersion >= 8 ? recordedInputs(steps, byId) : [];
   const aliases = new Map(steps.flatMap((step) => step.observations.map((event) => [event, step] as const)));
   const values = extractValues(events);
   const starts = events.filter((event) => event.type === 'session.start');
@@ -394,12 +495,18 @@ export function derive(log: readonly TraceEvent[], rulesVersion: RulesVersion = 
   // Версия создателя HAR закреплена за версией правил экспорта.
   const har = debuggerHar(events, rulesVersion >= 4 ? '0.1.1' : '0.1.0');
   const verification = excluded ? verifyOutcomes(events, steps, aliases, byId, excluded, rulesVersion >= 7) : {};
+  const incomplete = events.some((event) => event.type === 'session.stop' && event.data.incomplete === true)
+    || [...dropped.keys()].some((kind) => kind === 'capture.source.unavailable' || kind.startsWith('delivery.') && kind.endsWith('.unconfirmed'));
   const files: Record<string, string> = {
     'manifest.json': stableJson(manifest),
-    'recipe.md': recipe(steps, byId, starts, rulesVersion),
+    'recipe.md': recipe(steps, byId, starts, rulesVersion, new Map(inputs.map((input) => [input.step, input])), incomplete),
     'steps.json': stableJson({ steps, tab_links: links, evidence: events }),
     'api.json': stableJson({ requests: api, ...(har ? { har } : {}) }),
-    'values.json': stableJson({ values, variables: variations(steps, byId, values) }),
+    'values.json': stableJson({ values, variables: variations(steps, byId, values), ...(rulesVersion >= 8 ? {
+      inputs: inputs.map(({ number, step, field, event, value }) => ({ id: 'input_' + number, step, field,
+        value: event.id + '#/value', class: value.class, len: value.len, origin: value.origin,
+        ...(event.data.value_truncated === true ? { truncated: true } : {}) })),
+    } : {}) }),
     'verify.json': stableJson({ checks, ...verification }),
     'repair.schema.json': stableJson(repairSchema),
   };

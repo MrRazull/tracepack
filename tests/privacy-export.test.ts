@@ -39,6 +39,13 @@ function event(): TraceEvent {
 }
 
 describe('Privacy rules for capture and export', () => {
+  it.each(['API key: example-only', 'token=example-only', 'Cookie=session-example', 'токен: пример'])(
+    'защищает запись реквизита в обычном тексте (%s)', (sample) => {
+      expect(classifyValue(sample).class).toBe('secret');
+      expect(sanitizeMetadata({ text: sample })).toEqual({ text: '[redacted]' });
+    },
+  );
+
   it('recognizes credential aliases without matching generic keys', () => {
     for (const key of [
       'auth', 'authorization_code', 'session_key', 'password_reset_token', 'jwt', 'oauth_token',

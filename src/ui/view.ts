@@ -17,8 +17,8 @@ async function send<T>(op: string, fields: Record<string, unknown>): Promise<T> 
 // по таймауту, пока воркер может ещё выполнять исходную команду.
 export async function request<T>(op: string, fields: Record<string, unknown> = {}): Promise<T> {
   const pending = send<T>(op, fields);
-  if (!['status', 'history', 'snapshots', 'revisions', 'references'].includes(op)) return pending;
-  const delay = op === 'status' ? 6000 : op === 'references' ? 30_000 : 12_000;
+  if (!['status', 'history', 'snapshots', 'revisions', 'references', 'field-texts', 'field-preview'].includes(op)) return pending;
+  const delay = op === 'status' ? 6000 : ['references', 'field-texts', 'field-preview'].includes(op) ? 30_000 : 12_000;
   let deadline: number | undefined;
   const timeout = new Promise<never>((_, reject) => {
     deadline = window.setTimeout(() => reject(new Error('Время ожидания истекло. Повторите запрос.')), delay);

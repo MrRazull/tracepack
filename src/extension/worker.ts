@@ -7,7 +7,7 @@ import type { DroppedSummary, JsonObject, TraceEvent } from '../schema/events.js
 import { RULES_VERSION } from '../derive/bundle.js';
 import packageInfo from '../../package.json' with { type: 'json' };
 import { DebuggerCapture } from './debugger.js';
-import { discloseOptions, downloadBundle, exportRevisions, exportSnapshots, readEntries, screenshot } from './files.js';
+import { discloseOptions, downloadBundle, exportRevisions, exportSnapshots, fieldTextOptions, previewFieldText, readEntries, screenshot } from './files.js';
 import { selectedSnapshots } from './history.js';
 import { ingest, isBatch, isBudgetSignal, isDeparture } from './ingest.js';
 import { activePeriod } from './periods.js';
@@ -535,6 +535,8 @@ async function control(message: ControlMessage): Promise<unknown> {
   }
   if (message.op === 'inspect' && isUuidV7(message.session)) return readEntries(message.session);
   if (message.op === 'references' && isUuidV7(message.session)) return discloseOptions(message.session, message.through);
+  if (message.op === 'field-texts' && isUuidV7(message.session)) return fieldTextOptions(message.session, message.through);
+  if (message.op === 'field-preview' && isUuidV7(message.session)) return previewFieldText(message.session, message.through, message.reference);
   if (message.op === 'revisions' && isUuidV7(message.session)) return exportRevisions(message.session);
   if (message.op === 'export') return downloadBundle(message);
   if (message.op === 'screenshot') return screenshot();

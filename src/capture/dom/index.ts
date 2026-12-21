@@ -6,6 +6,7 @@ import { safeText, safeUrl } from '../privacy.js';
 import { fingerprintReader } from './fingerprint.js';
 import {
   createDropBag,
+  capUtf8,
   emitRecord,
   eventElement,
   isContentEditableElement,
@@ -81,7 +82,10 @@ function readEditableValue(element: Element): string {
   const tag = element.tagName.toLowerCase();
   if (tag === 'input') return (element as HTMLInputElement).value;
   if (tag === 'textarea') return (element as HTMLTextAreaElement).value;
-  if (isContentEditableElement(element)) return element.textContent ?? '';
+  if (isContentEditableElement(element)) {
+    // У текстового узла нет разметки строк. В редакторе блоки и <br> добавляют видимые переносы.
+    return element instanceof HTMLElement && element.childElementCount > 0 ? element.innerText : element.textContent ?? '';
+  }
   return '';
 }
 
@@ -345,7 +349,13 @@ export function startDomCapture(options: DomCaptureOptions): () => void {
       if (cached?.password) dropped.add('privacy.password');
     } else {
       const raw = readEditableValue(target);
-      values.push(makeLocalValue({ raw, path: ['value'], origin: fieldOrigin(event, inputType), context: privacy.context }, dropped));
+      const { value, truncated } = capUtf8(raw);
+      data.value_truncated = truncated;
+      if (truncated) {
+        dropped.add('value.truncated');
+      }
+      values.push(makeLocalValue({ raw: value, path: ['value'], origin: fieldOrigin(event, inputType), context: privacy.context,
+        ...(truncated ? { retainRaw: false } : {}) }, dropped));
       if (cached?.data !== null && cached?.data !== undefined) {
         values.push(makeLocalValue({ raw: cached.data, path: ['beforeinput', 'data'], origin: fieldOrigin(event, inputType), context: { ...privacy.context, inputType } }, dropped));
       }
@@ -415,9 +425,13 @@ export function startDomCapture(options: DomCaptureOptions): () => void {
     const dropped = createDropBag(options.emit);
     const schedule = ['Enter', ' ', 'Tab', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown'].includes(keyEvent.key);
     const before = schedule ? snapshotBefore(target, dropped) : null;
-    const privacy = target ? privacyTarget(target) : null;
-    const key = privacy?.password ? '[redacted]' : (safeText(keyEvent.key, 32) || 'Unidentified');
-    const code = privacy?.password ? '[redacted]' : (safeText(keyEvent.code, 32) || '');
+    target = effectiveElement(target);
+    const privacy = target ? privacyTarget(target, fieldPrivacy) : null;
+    const character = keyEvent.key.length === 1 || (keyEvent.key.length === 2 && (keyEvent.key.codePointAt(0) ?? 0) > 0xffff);
+    const printable = target !== null && isEditableElement(target) && character
+      && ((!keyEvent.ctrlKey && !keyEvent.metaKey && !keyEvent.altKey) || keyEvent.getModifierState('AltGraph'));
+    const key = privacy?.password ? '[redacted]' : printable ? '[character]' : (safeText(keyEvent.key, 32) || 'Unidentified');
+    const code = privacy?.password ? '[redacted]' : printable ? '' : (safeText(keyEvent.code, 32) || '');
     const data: JsonObject = {
       key,
       code,
@@ -430,6 +444,7 @@ export function startDomCapture(options: DomCaptureOptions): () => void {
       isComposing: keyEvent.isComposing,
     };
     if (privacy?.password) data.privacy = { password: true };
+    else if (printable) data.printable = true;
     if (target) data.element = fingerprints.read(target, dropped);
     const id = emitActionRecord('key', data, undefined);
     dropped.flush();

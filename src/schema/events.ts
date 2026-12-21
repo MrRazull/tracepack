@@ -195,6 +195,7 @@ export interface KeyEventData extends JsonObject {
 export interface InputEventData extends JsonObject {
   value: ValueRef;
   inputType: string;
+  value_truncated?: boolean;
   beforeinput?: BeforeInputData;
   composition?: CompositionData;
   element?: ElementFingerprint;
@@ -543,6 +544,7 @@ function isKnownData(type: string, data: UnknownRecord, dropped: unknown): boole
   if (type === "input") {
     if (!own(data, "value") || !isValueRef(data.value)) return false;
     if (!own(data, "inputType") || !isNonEmptyString(data.inputType)) return false;
+    if (own(data, "value_truncated") && typeof data.value_truncated !== "boolean") return false;
     if (own(data, "beforeinput") && !isBeforeInput(data.beforeinput)) return false;
     if (own(data, "composition") && !isComposition(data.composition)) return false;
   }

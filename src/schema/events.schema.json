@@ -351,6 +351,7 @@
                         "element": { "$ref": "#/$defs/elementFingerprint" },
                         "value": { "$ref": "#/$defs/valueRef" },
                         "inputType": { "type": "string", "minLength": 1 },
+                        "value_truncated": { "type": "boolean" },
                         "beforeinput": { "$ref": "#/$defs/beforeInput" },
                         "composition": { "$ref": "#/$defs/composition" }
                       }

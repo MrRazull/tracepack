@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { derive } from '../src/derive/bundle.js';
+import { derive, RULES_VERSION } from '../src/derive/bundle.js';
 import type { RulesVersion } from '../src/derive/bundle.js';
 import type { JsonObject, TraceEvent } from '../src/schema/events.js';
 
@@ -54,7 +54,7 @@ describe('Сетевые факты по версии правил', () => {
   it('показывает GET чтением и связывает с ним последующее изменение интерфейса при отправке формы', () => {
     const log = [submit, request, state];
     const bundle = derive(log);
-    expect(bundle.manifest.rules_version).toBe(7);
+    expect(bundle.manifest.rules_version).toBe(RULES_VERSION);
     expect(JSON.parse(bundle.files['api.json']!).requests[0]).toMatchObject({ effect: 'read', effect_basis: 'http_method' });
     expect(verify(log)).toMatchObject([{ step: submit.id, scope: 'ui', status: 'evidence_observed',
       responses: [{ event: request.id, method: 'GET', status: 200 }],

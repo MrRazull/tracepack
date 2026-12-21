@@ -22,8 +22,9 @@ const credentialWords = new Set([
 ]);
 const keyQualifiers = new Set(['access', 'api', 'auth', 'client', 'encryption', 'private', 'refresh', 'secret', 'session', 'signing']);
 const PASSWORD_NAME = /(?:^|\W|_)(?:password|passwd)(?:$|\W|_)/i;
-const PRIVATE_HEADER_TEXT = /(?:^|[^\w-])(?:authorization|proxy-authorization|cookie2?|set-cookie2?)[\t ]*:/i;
+const PRIVATE_HEADER_TEXT = /(?:^|[^\w-])(?:authorization|proxy-authorization|cookie2?|set-cookie2?)[\t ]*[:=]/i;
 const PASSWORD_ASSIGNMENT = /(?:^|[^\p{L}\p{N}_-])(?:password|passwd|пароль)[\t ]*[:=]/iu;
+const CREDENTIAL_ASSIGNMENT = /(?:^|[\s{,;&"'?])([a-z][a-z\d_-]{1,47}(?:[\t ]+[a-z][a-z\d_-]{1,23}){0,2}|токен|секрет)["']?[\t ]*[:=][\t ]*['"]?\S/giu;
 const PII_NAME = /(?:^|\W|_)(?:e?mail|phone|mobile|telephone|address|passport|ssn|surname|birthdate|first[\s_-]?name|last[\s_-]?name|full[\s_-]?name)(?:$|\W|_)/i;
 const PII_AUTOCOMPLETE = /(?:^|\s)(?:name|(?:given|additional|family)-name|email|tel(?:-[\w-]+)?|street-address|address-line[1-3]|postal-code|bday(?:-\w+)?|cc-(?:name|number|exp(?:-month|-year)?))(?:$|\s)/i;
 const SECRET_AUTOCOMPLETE = /(?:^|\s)(?:current-password|new-password|one-time-code|cc-csc)(?:$|\s)/i;
@@ -99,15 +100,23 @@ export function isPasswordField(name: string, type: string | undefined, autocomp
 }
 
 function forbiddenText(raw: string): boolean {
-  return (raw.includes(':') && PRIVATE_HEADER_TEXT.test(raw))
-    || ((raw.includes(':') || raw.includes('=')) && PASSWORD_ASSIGNMENT.test(raw));
+  return (raw.includes(':') || raw.includes('=')) && (PRIVATE_HEADER_TEXT.test(raw) || PASSWORD_ASSIGNMENT.test(raw));
+}
+
+function hasCredentialAssignment(raw: string): boolean {
+  if (!raw.includes(':') && !raw.includes('=')) return false;
+  for (const [, name] of raw.matchAll(CREDENTIAL_ASSIGNMENT)) {
+    if (name && (isCredentialName(name) || /^(?:токен|секрет)$/iu.test(name))) return true;
+  }
+  return false;
 }
 
 export function classifyValue(raw: string, context: ValueContext = {}): ValueClassification {
   const field = fieldClass(context);
   if (field?.retainRaw === false || forbiddenText(raw)) return { class: 'secret', retainRaw: false };
   TOKEN_TEXT.lastIndex = 0;
-  if (field?.class === 'secret' || (raw.includes('-----') && PRIVATE_KEY.test(raw)) || TOKEN_TEXT.test(raw)) return { class: 'secret', retainRaw: true };
+  if (field?.class === 'secret' || (raw.includes('-----') && PRIVATE_KEY.test(raw)) || TOKEN_TEXT.test(raw)
+    || hasCredentialAssignment(raw)) return { class: 'secret', retainRaw: true };
   if (field?.class === 'pii' || (raw.includes('@') && OTHER_EMAIL.test(raw)) || redactPhones(raw, context.name ?? '') !== raw) {
     return { class: 'pii', retainRaw: true };
   }
@@ -116,7 +125,7 @@ export function classifyValue(raw: string, context: ValueContext = {}): ValueCla
 
 /** Убирает личные значения из открытой фразы до усечения и сериализации. */
 export function redactText(raw: string, context: ValueContext = {}): string {
-  if (fieldClass(context) || forbiddenText(raw) || (raw.includes('-----') && PRIVATE_KEY.test(raw))) return REDACTED;
+  if (fieldClass(context) || forbiddenText(raw) || (raw.includes('-----') && PRIVATE_KEY.test(raw)) || hasCredentialAssignment(raw)) return REDACTED;
   const tokens = raw.replace(TOKEN_TEXT, REDACTED);
   const emails = tokens.includes('@') ? tokens.replace(EMAIL_TEXT, REDACTED) : tokens;
   if (emails.includes('@') && OTHER_EMAIL.test(emails)) return REDACTED;

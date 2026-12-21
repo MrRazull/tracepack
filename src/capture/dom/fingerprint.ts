@@ -85,7 +85,13 @@ export function sha1Fingerprint(value: string): `sha1:${string}` {
   return `sha1:${hex}`;
 }
 
+function hasPrivateText(element: Element): boolean {
+  return ['input', 'textarea', 'select', 'option', 'script', 'style', 'noscript'].includes(element.tagName.toLowerCase())
+    || isContentEditableElement(element);
+}
+
 function textContentBounded(element: Element, dropped: DropBag): string | null {
+  if (hasPrivateText(element)) return null;
   const parts: string[] = [];
   let nodes = 0;
   let chars = 0;
@@ -100,10 +106,7 @@ function textContentBounded(element: Element, dropped: DropBag): string | null {
       chars += part.length;
       return;
     }
-    if (!(node instanceof Element)) return;
-    const tag = node.tagName.toLowerCase();
-    if (['input', 'textarea', 'select', 'option', 'script', 'style', 'noscript'].includes(tag)
-      || isContentEditableElement(node)) return;
+    if (!(node instanceof Element) || hasPrivateText(node)) return;
     for (let index = 0; index < Math.min(node.childNodes.length, 12); index += 1) visit(node.childNodes[index]!, depth + 1);
   };
   for (let index = 0; index < Math.min(element.childNodes.length, 12); index += 1) visit(element.childNodes[index]!, 0);

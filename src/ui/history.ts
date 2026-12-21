@@ -1,4 +1,4 @@
-import type { HistoryPage, HistorySnapshot } from '../capture/protocol.js';
+import type { FieldTextChoice, FieldTextChoices, HistoryPage, HistorySnapshot } from '../capture/protocol.js';
 import type { ExportSnapshot } from '../export/revisions.js';
 import type { Recording } from '../extension/recording.js';
 import type { TraceEvent } from '../schema/events.js';
@@ -22,6 +22,8 @@ export const historyUI = {
   private: byId<HTMLDetailsElement>('private'),
   reference: byId<HTMLSelectElement>('reference'),
   reveal: byId<HTMLButtonElement>('reveal'),
+  fieldTexts: byId<HTMLUListElement>('field-texts'),
+  exportFields: byId<HTMLButtonElement>('export-fields'),
   purge: byId<HTMLButtonElement>('purge'),
 };
 
@@ -150,6 +152,7 @@ export async function selectAttempt(session: string, reset = true): Promise<void
 export async function selectComparison(session: string): Promise<void> {
   ui.compare.value = session;
   const ids = [ui.session.value, ui.compare.value].filter(Boolean);
+  const rawBefore = snapshots[ui.session.value]?.rawAvailable;
   snapshots = await request<Record<string, HistorySnapshot>>('snapshots', {
     sessions: ids, ...(ui.private.open ? { referenceSession: ui.session.value } : {}),
   });
@@ -162,12 +165,7 @@ export async function selectComparison(session: string): Promise<void> {
     if (!pinned.has(id)) pinned.set(id, last.through);
   }));
   drawSelection();
-  if (snapshots[ui.session.value]?.rawAvailable === false) {
-    resetReferences();
-    ui.reference.replaceChildren(new Option('Нет доступных значений', ''));
-    referenceKey = ui.session.value + ':' + ui.revision.value;
-  }
-  await loadReferences();
+  await loadReferences(rawBefore !== false && snapshots[ui.session.value]?.rawAvailable === false);
 }
 
 function versionState(item: ExportSnapshot): string {
@@ -230,7 +228,7 @@ function drawSelection(): void {
     ? 'С поздними событиями' : 'Событий до остановки · ' + selected.recorded.toLocaleString('ru-RU');
   setText(byId('selected-info'), activeVersion + ' · ' + versionState(selected));
   setText(byId('raw-scope'), 'Попытка ' + current.take + ', до события №' + selected.through +
-    '. Обычный ZIP скрывает исходные значения. Можно добавить одно значение с подтверждением.');
+    '. Точный текст добавляется в архив по вашему выбору.');
 }
 
 export function changeVersion(comparison: boolean): void {
@@ -249,6 +247,98 @@ function resetReferences(): void {
   referenceKey = '';
   ui.reference.replaceChildren(new Option('Выберите значение', ''));
   ui.reveal.disabled = true;
+  ui.fieldTexts.replaceChildren();
+  ui.fieldTexts.hidden = true;
+  ui.exportFields.hidden = true;
+  ui.exportFields.disabled = true;
+  hint(byId('field-text-note'), '');
+}
+
+const textStatus: Record<FieldTextChoice['status'], string> = {
+  available: '', unavailable: ' · исходник недоступен', protected: ' · скрыто правилами приватности',
+  truncated: ' · текст усечён', empty: ' · пустое поле',
+};
+const originLabels = new Map([
+  ['typed', 'набрано'], ['clipboard', 'вставлено'], ['autofill', 'автозаполнение'], ['api', 'из API'], ['url', 'из URL'],
+]);
+
+function showFieldTexts(result: FieldTextChoices, session: string, through: number, generation: number): void {
+  const rows = result.fields.map(({ field, len, number, ref, status, origin, host }) => {
+    const row = document.createElement('li');
+    const name = 'Шаг ' + number + ' в попытке · ' + field + ' · ' + len + ' симв.'
+      + (host ? ' · ' + host : '') + ' · ' + (originLabels.get(origin) ?? 'источник неизвестен');
+    if (!ref) {
+      row.textContent = name + textStatus[status];
+      return row;
+    }
+    const label = document.createElement('label');
+    label.className = 'check';
+    const choose = document.createElement('input');
+    choose.type = 'checkbox';
+    choose.value = ref;
+    choose.disabled = ui.save.disabled;
+    const caption = document.createElement('span');
+    caption.textContent = name;
+    label.append(choose, caption);
+    choose.addEventListener('change', updateFieldExport);
+    const toggle = document.createElement('button');
+    toggle.className = 'more';
+    toggle.type = 'button';
+    toggle.disabled = ui.save.disabled;
+    toggle.textContent = 'Посмотреть текст';
+    toggle.setAttribute('aria-label', 'Посмотреть текст шага ' + number);
+    toggle.setAttribute('aria-expanded', 'false');
+    const preview = document.createElement('pre');
+    preview.id = 'field-preview-' + number;
+    preview.hidden = true;
+    toggle.setAttribute('aria-controls', preview.id);
+    toggle.addEventListener('click', async () => {
+      if (!preview.hidden) {
+        preview.textContent = '';
+        preview.hidden = true;
+        toggle.textContent = 'Посмотреть текст';
+        toggle.setAttribute('aria-label', 'Посмотреть текст шага ' + number);
+        toggle.setAttribute('aria-expanded', 'false');
+        return;
+      }
+      toggle.dataset.loading = 'true';
+      toggle.disabled = true;
+      try {
+        const text = await request<string>('field-preview', { session, through, reference: ref });
+        if (generation !== referenceRequest) return;
+        preview.textContent = text;
+        preview.hidden = false;
+        toggle.textContent = 'Скрыть текст';
+        toggle.setAttribute('aria-label', 'Скрыть текст шага ' + number);
+        toggle.setAttribute('aria-expanded', 'true');
+      } catch (error) {
+        if (generation !== referenceRequest) return;
+        announce(ui.fieldTexts, error instanceof Error ? error.message : 'Текст недоступен.', true);
+      } finally {
+        delete toggle.dataset.loading;
+        toggle.disabled = ui.save.disabled;
+      }
+    });
+    row.append(label, toggle, preview);
+    return row;
+  });
+  ui.fieldTexts.replaceChildren(...rows);
+  ui.fieldTexts.hidden = !rows.length;
+  ui.exportFields.hidden = !result.fields.some((item) => item.ref !== undefined);
+  hint(byId('field-text-note'), !rows.length ? 'В этой версии нет записей итогового текста полей.'
+    : result.total > rows.length ? 'Показано ' + rows.length + ' из ' + result.total + ' полей. Отметьте текст для ZIP.'
+      : 'Отметьте текст для ZIP. Значения можно посмотреть локально.');
+  updateFieldExport();
+}
+
+export function selectedFieldRefs(): string[] {
+  return Array.from(ui.fieldTexts.querySelectorAll<HTMLInputElement>('input:checked'), (input) => input.value);
+}
+
+function updateFieldExport(): void {
+  const count = selectedFieldRefs().length;
+  ui.exportFields.disabled = ui.save.disabled || count === 0;
+  setText(ui.exportFields, 'Скачать ZIP с текстом' + (count ? ' (' + count + ')' : ''));
 }
 
 export async function loadReferences(force = false): Promise<void> {
@@ -263,18 +353,27 @@ export async function loadReferences(force = false): Promise<void> {
   resetReferences();
   referenceKey = key;
   const generation = referenceRequest;
-  try {
-    const refs = await request<Reference[]>('references', { session, through });
-    if (generation !== referenceRequest || ui.session.value !== session || Number(ui.revision.value) !== through) return;
-    const options = refs.map((item) =>
-      new Option(item.type + ' · ' + item.path + ' · ' + item.class + ' · ' + item.len + ' симв. · ' + item.ref.slice(-6), item.ref));
-    if (options.length) ui.reference.append(...options);
-    else ui.reference.replaceChildren(new Option('Нет доступных значений', ''));
-  } catch (error) {
-    if (generation !== referenceRequest) return;
-    referenceKey = '';
-    announce(ui.reference, error instanceof Error ? error.message : 'Список значений недоступен.', true);
-  }
+  const isCurrent = () => generation === referenceRequest && ui.private.open && ui.session.value === session && Number(ui.revision.value) === through;
+  hint(byId('field-text-note'), 'Ищу итоговые значения полей…');
+  await Promise.all([
+    request<Reference[]>('references', { session, through }).then((refs) => {
+      if (!isCurrent()) return;
+      const options = refs.map((item) =>
+        new Option(item.type + ' · ' + item.path + ' · ' + item.class + ' · ' + item.len + ' симв. · ' + item.ref.slice(-6), item.ref));
+      if (options.length) ui.reference.append(...options);
+      else ui.reference.replaceChildren(new Option('Нет доступных значений', ''));
+    }).catch((error: unknown) => {
+      if (!isCurrent()) return;
+      referenceKey = '';
+      announce(ui.reference, error instanceof Error ? error.message : 'Список значений недоступен.', true);
+    }),
+    request<FieldTextChoices>('field-texts', { session, through }).then((result) => {
+      if (isCurrent()) showFieldTexts(result, session, through, generation);
+    }).catch((error: unknown) => {
+      if (!isCurrent()) return;
+      hint(byId('field-text-note'), error instanceof Error ? error.message : 'Список полей недоступен.');
+    }),
+  ]);
 }
 
 export function setHistoryDisabled(disabled: boolean, recording: boolean): void {
@@ -295,4 +394,8 @@ export function setHistoryDisabled(disabled: boolean, recording: boolean): void 
   ui.revision.disabled = disabled || ui.revision.options.length < 2;
   ui.compareRevision.disabled = disabled || ui.compareRevision.options.length < 2;
   ui.reference.disabled = disabled;
+  for (const control of ui.fieldTexts.querySelectorAll<HTMLInputElement | HTMLButtonElement>('input,button')) {
+    control.disabled = ui.save.disabled || control.dataset.loading === 'true';
+  }
+  updateFieldExport();
 }

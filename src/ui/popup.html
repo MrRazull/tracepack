@@ -95,10 +95,13 @@
           <button id="refresh-download" class="more" hidden>Проверить загрузку</button>
         </div>
         <details id="private">
-          <summary>Исходные значения</summary>
+          <summary>Текст полей и исходные значения</summary>
           <div class="stack">
             <p id="raw-scope" class="hint"></p>
-            <label for="reference">Значение для раскрытия</label>
+            <p id="field-text-note" class="hint" role="status"></p>
+            <ul id="field-texts" aria-label="Итоговый текст полей" hidden></ul>
+            <button id="export-fields" hidden disabled>Скачать ZIP с текстом</button>
+            <label for="reference">Раскрыть отдельное исходное значение</label>
             <select id="reference"></select>
             <button id="reveal" disabled>Скачать с раскрытием</button>
             <button id="purge" class="danger" disabled>Удалить исходные значения</button>

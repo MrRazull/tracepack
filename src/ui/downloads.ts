@@ -38,7 +38,7 @@ export function drawDelivery(): void {
   retry.hidden = last.state !== 'unknown';
 }
 
-export async function saveArchive(reference?: string): Promise<void> {
+export async function saveArchive(reveal?: string | readonly string[]): Promise<void> {
   const sessions = [ui.session.value, ui.compare.value].filter(Boolean);
   const snapshots = { [ui.session.value]: Number(ui.revision.value) };
   if (ui.compare.value) snapshots[ui.compare.value] = Number(ui.compareRevision.value);
@@ -49,12 +49,13 @@ export async function saveArchive(reference?: string): Promise<void> {
   receipt.hidden = false;
   show.hidden = true;
   retry.hidden = true;
-  receipt.dataset.caution = String(Boolean(reference));
+  receipt.dataset.caution = String(Boolean(reveal));
   setText(byId('download-name'), '');
-  setText(byId('message'), reference ? 'Готовлю ZIP с раскрытием…' : 'Готовлю ZIP…');
+  setText(byId('message'), reveal ? 'Готовлю ZIP с раскрытием…' : 'Готовлю ZIP…');
   try {
     const answer = await request<ExportResult>('export', {
-      sessions, snapshots, ...(reference ? { reference, disclose: true } : {}),
+      sessions, snapshots, ...(typeof reveal === 'string' ? { reference: reveal, disclose: true }
+        : reveal ? { fieldReferences: reveal, disclose: true } : {}),
     });
     last = answer.delivery;
   } finally {
