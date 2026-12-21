@@ -10,8 +10,8 @@ import type { EventDraft, JsonObject, TraceEvent } from '../../src/schema/events
 import type { ExportSnapshot } from '../../src/export/revisions.js';
 import { RULES_VERSION } from '../../src/derive/bundle.js';
 
-async function seed(page: Page, targetBytes: number, process?: string) {
-  return page.evaluate(async ({ targetBytes, previous }) => {
+async function seed(page: Page, targetBytes: number, process?: string, fieldText?: string) {
+  return page.evaluate(async ({ targetBytes, previous, fieldText }) => {
     const { openTracepackCore, uuidv7 } = await import(chrome.runtime.getURL('core.js')) as typeof import('../../src/core/index.js');
     const core = await openTracepackCore();
     const session = uuidv7();
@@ -29,6 +29,15 @@ async function seed(page: Page, targetBytes: number, process?: string) {
       await core.log.append([{ event: draft('session.start', { goal: 'Объём тестовой записи' }) }]);
       const prepared = await core.vault.prepareValue({ id: uuidv7(), raw: 'synthetic@example.invalid', origin: { kind: 'typed' } });
       await core.log.append([{ event: draft('fixture.value', { value: prepared.value }), values: [prepared] }]);
+      if (fieldText !== undefined) {
+        const field = await core.vault.prepareValue({ id: uuidv7(), raw: fieldText, origin: { kind: 'typed' } });
+        const element = { tag: 'textarea', role: 'textbox', name: 'Комментарий к проверке', text: null,
+          attrs: { id: 'notes' }, path: 'form#fixture > textarea#notes', anchors: [], shadow: [], frame_chain: [],
+          rect: [0, 0, 100, 30], neighbors: { label: 'Комментарий к проверке', prev_text: null },
+          candidates: [], fp: 'sha1:' + '0'.repeat(40) };
+        await core.log.append([{ event: draft('input', { element, value: field.value, inputType: 'insertText', value_truncated: false }),
+          values: [field] }]);
+      }
       if (targetBytes) await core.log.append([{ event: draft('fixture.note', { text: 'Уведомление для legacy-report@example.invalid получено.' }) }]);
       const input = { text: 'Readable local fixture text / '.repeat(250), cookie: 'private-test-cookie' };
       while (bytes < targetBytes) {
@@ -42,7 +51,7 @@ async function seed(page: Page, targetBytes: number, process?: string) {
       }) }]);
       return { session, process, bytes, ids, through: ids.length, ref: prepared.value.raw_ref! };
     } finally { core.close(); }
-  }, { targetBytes, previous: process ?? null });
+  }, { targetBytes, previous: process ?? null, fieldText });
 }
 
 async function downloads(page: Page) {
@@ -120,6 +129,15 @@ test('popup закрепляет версию, показывает поздне
     await expect(popup.locator('#reference option')).toHaveCount(1);
     await expect(popup.locator('#reveal')).toBeDisabled();
     await popup.reload();
+    await expect(popup.locator('#session')).toHaveValue(second.session);
+    await expect(popup.locator('#compare')).toHaveValue('');
+    await popup.locator('#history-panel > summary').click();
+    await expect(popup.locator('#receipt')).toBeVisible();
+    await expect(popup.locator('#download-scope')).toHaveText('Попытка 1 · до события №' + first.through
+      + '. Сравнение с попыткой 2 · до события №' + second.through);
+    await expect(popup.locator('#message')).toContainText('С раскрытием');
+    await expect(popup.locator('#show-download')).toBeVisible();
+    await popup.locator('#history-panel > summary').click();
     await popup.locator('#session').selectOption(first.session);
     await popup.locator('#private summary').click();
     await expect(popup.locator('#reference option')).toHaveText('Нет доступных значений');
@@ -181,6 +199,53 @@ test('две попытки суммарно больше 5 МБ сохраня�
     expect(evidence.map(({ id }) => id)).toEqual([...first.ids, ...second.ids]);
     expect(evidence.some((event) => JSON.stringify(event).includes('legacy-report@example.invalid'))).toBe(false);
   } finally { await extension.context.close(); }
+});
+
+test('экспорт сравнения с длинной попыткой раскрывает выбранное поле только в описи', async ({}, info) => {
+  test.setTimeout(120_000);
+  const parent = await realpath(tmpdir());
+  const profile = await mkdtemp(join(parent, 'tracepack-parts-'));
+  let extension: Awaited<ReturnType<typeof loadTracepack>> | undefined;
+  try {
+    extension = await loadTracepack(info, profile);
+    const popup = extension.page;
+    const text = 'Проверочный текст для сравнения';
+    const primary = await seed(popup, 0, undefined, text);
+    const comparison = await seed(popup, 5_032_000, primary.process);
+    await popup.goto(new URL('popup.html', popup.url()).href);
+    await popup.locator('#session').selectOption(primary.session);
+    await popup.locator('#compare').selectOption(comparison.session);
+    await popup.locator('#private summary').click();
+    await popup.getByRole('checkbox', { name: /Комментарий к проверке/ }).check();
+    popup.once('dialog', (dialog) => dialog.accept());
+    const disclosed = await clickArchive(popup, info, '#export-fields');
+    expect(disclosed.length).toBeGreaterThan(1);
+    const receipt = readZip(disclosed.at(-1)!);
+    expect(JSON.parse(receipt.get('parts.manifest.json')!.toString()).revisions).toMatchObject([
+      { session: primary.session, through: primary.through }, { session: comparison.session, through: comparison.through },
+    ]);
+    expect(JSON.parse(receipt.get('disclosure.json')!.toString()).inputs).toEqual([expect.objectContaining({ raw: text })]);
+    for (const part of disclosed.slice(0, -1)) {
+      expect([...readZip(part).values()].some((entry) => entry.includes(text))).toBe(false);
+    }
+    await expect(popup.locator('#message')).toContainText('С раскрытием');
+
+    const plain = await clickArchive(popup, info);
+    expect(plain).toHaveLength(disclosed.length);
+    expect(readZip(plain.at(-1)!).has('parts.manifest.json')).toBe(true);
+    for (const part of plain) {
+      const archive = readZip(part);
+      expect(archive.has('disclosure.json')).toBe(false);
+      expect([...archive.values()].some((entry) => entry.includes(text))).toBe(false);
+    }
+    await expect(popup.locator('#message')).toContainText('Без раскрытия');
+  } finally {
+    await extension?.context.close();
+    const resolved = await realpath(profile);
+    expect(dirname(resolved)).toBe(parent);
+    expect(basename(resolved)).toMatch(/^tracepack-parts-/);
+    await rm(resolved, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
 });
 
 for (const mb of [5, 10, 16]) {

@@ -5,6 +5,7 @@ export interface ValueContext {
   readonly name?: string;
   readonly inputType?: string;
   readonly autocomplete?: string;
+  readonly personalField?: boolean;
 }
 
 interface ValueClassification {
@@ -26,6 +27,8 @@ const PRIVATE_HEADER_TEXT = /(?:^|[^\w-])(?:authorization|proxy-authorization|co
 const PASSWORD_ASSIGNMENT = /(?:^|[^\p{L}\p{N}_-])(?:password|passwd|пароль)[\t ]*[:=]/iu;
 const CREDENTIAL_ASSIGNMENT = /(?:^|[\s{,;&"'?])([a-z][a-z\d_-]{1,47}(?:[\t ]+[a-z][a-z\d_-]{1,23}){0,2}|токен|секрет)["']?[\t ]*[:=][\t ]*['"]?\S/giu;
 const PII_NAME = /(?:^|\W|_)(?:e?mail|phone|mobile|telephone|address|passport|ssn|surname|birthdate|first[\s_-]?name|last[\s_-]?name|full[\s_-]?name)(?:$|\W|_)/i;
+const PERSONAL_NAME_LABEL = /^(?:name|(?:given|family|contact|customer|recipient|applicant|legal) name|date of birth|имя(?: и фамилия| (?:контакта|клиента|получателя))?|фамилия и имя|отчество|ф\.?\s*и\.?\s*о\.?|фамилия имя отчество|дата рождения)$/iu;
+const PERSONAL_FIELD_LABEL = /(?:^|[^\p{L}\p{N}])(?:почта|телефон|паспорт|фамилия|фио|адрес)(?=$|[^\p{L}\p{N}])/iu;
 const PII_AUTOCOMPLETE = /(?:^|\s)(?:name|(?:given|additional|family)-name|email|tel(?:-[\w-]+)?|street-address|address-line[1-3]|postal-code|bday(?:-\w+)?|cc-(?:name|number|exp(?:-month|-year)?))(?:$|\s)/i;
 const SECRET_AUTOCOMPLETE = /(?:^|\s)(?:current-password|new-password|one-time-code|cc-csc)(?:$|\s)/i;
 const PRIVATE_KEY = /-----BEGIN [A-Z ]*PRIVATE KEY-----/i;
@@ -73,8 +76,15 @@ export function isCredentialName(value: string): boolean {
   return false;
 }
 
+export function isPersonalFieldLabel(label: string): boolean {
+  const words = label.trim().replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/[\s_-]+/gu, ' ').replace(/[\s:*]+$/gu, '')
+    .replace(/\s*\((?:optional|required|необязательно|обязательно)\)$/iu, '');
+  return PII_NAME.test(words) || PERSONAL_FIELD_LABEL.test(words) || PERSONAL_NAME_LABEL.test(words);
+}
+
 function fieldClass(context: ValueContext): ValueClassification | null {
-  if (!context.name && !context.inputType && !context.autocomplete) return null;
+  if (!context.name && !context.inputType && !context.autocomplete && !context.personalField) return null;
   const name = context.name?.trim() ?? '';
   const inputType = context.inputType?.trim().toLowerCase();
   const words = name.replace(/([a-z0-9])([A-Z])/g, '$1 $2');
@@ -88,7 +98,7 @@ function fieldClass(context: ValueContext): ValueClassification | null {
     return { class: 'secret', retainRaw: true };
   }
   if (inputType === 'email' || inputType === 'tel' || PII_NAME.test(words) || name.toLowerCase() === 'name'
-    || PII_AUTOCOMPLETE.test(autocomplete)) {
+    || PII_AUTOCOMPLETE.test(autocomplete) || context.personalField) {
     return { class: 'pii', retainRaw: true };
   }
   return null;

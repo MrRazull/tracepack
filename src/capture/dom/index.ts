@@ -427,8 +427,10 @@ export function startDomCapture(options: DomCaptureOptions): () => void {
     const before = schedule ? snapshotBefore(target, dropped) : null;
     target = effectiveElement(target);
     const privacy = target ? privacyTarget(target, fieldPrivacy) : null;
+    const editable = target !== null && (isEditableElement(target) || doc.designMode.toLowerCase() === 'on'
+      || ['textbox', 'searchbox'].includes(target.getAttribute('role') ?? ''));
     const character = keyEvent.key.length === 1 || (keyEvent.key.length === 2 && (keyEvent.key.codePointAt(0) ?? 0) > 0xffff);
-    const printable = target !== null && isEditableElement(target) && character
+    const printable = editable && character
       && ((!keyEvent.ctrlKey && !keyEvent.metaKey && !keyEvent.altKey) || keyEvent.getModifierState('AltGraph'));
     const key = privacy?.password ? '[redacted]' : printable ? '[character]' : (safeText(keyEvent.key, 32) || 'Unidentified');
     const code = privacy?.password ? '[redacted]' : printable ? '' : (safeText(keyEvent.code, 32) || '');
@@ -442,6 +444,7 @@ export function startDomCapture(options: DomCaptureOptions): () => void {
       repeat: keyEvent.repeat,
       location: keyEvent.location,
       isComposing: keyEvent.isComposing,
+      ...(target ? { target_editable: editable } : {}),
     };
     if (privacy?.password) data.privacy = { password: true };
     else if (printable) data.printable = true;

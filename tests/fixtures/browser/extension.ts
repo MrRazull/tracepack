@@ -12,7 +12,7 @@ export interface ExtensionFixture {
   tabId(url: string): Promise<number>;
 }
 
-export async function loadTracepack(testInfo: TestInfo, profile = ''): Promise<ExtensionFixture> {
+export async function loadTracepack(testInfo: TestInfo, profile = '', { backForwardCache = false } = {}): Promise<ExtensionFixture> {
   const dist = process.env.TRACEPACK_TEST_DIST ?? fileURLToPath(new URL('../../../dist/', import.meta.url));
   const extension = testInfo.outputPath('tracepack');
   await cp(dist, extension, { recursive: true });
@@ -31,6 +31,7 @@ export async function loadTracepack(testInfo: TestInfo, profile = ''): Promise<E
   const context = await chromium.launchPersistentContext(profile, {
     ...extensionOptions, headless: true,
     acceptDownloads: true, downloadsPath,
+    ...(backForwardCache ? { ignoreDefaultArgs: ['--disable-back-forward-cache'] } : {}),
     args: ['--disable-extensions-except=' + extension, '--load-extension=' + extension],
   });
   try {

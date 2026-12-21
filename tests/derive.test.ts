@@ -32,6 +32,14 @@ describe('Детерминированный бандл', () => {
     expect(createHash('sha256').update(JSON.stringify(derive(trace(name), 7).files)).digest('hex')).toBe(expected);
   });
 
+  it.each([
+    ['clipboard-tabs', 'a8987fb004e3b23317e86371e751fb3881091a48a3301d4b1acc20f0dd76453d'],
+    ['spa-api-form', '54f0904d7441de00dadbce3a7f6474e1fa8ec2ecdb2c13843b6c74de5d6a93ec'],
+    ['dashboard-filters', '99c40731c2e5fe0ae1a138c2623bbc1fdd0fb5ae5909e9575ef6fda9d0d77652'],
+  ])('для %s воспроизводит правила 8 из выпуска 0.1.7', (name, expected) => {
+    expect(createHash('sha256').update(JSON.stringify(derive(trace(name), 8).files)).digest('hex')).toBe(expected);
+  });
+
   it('выводит итоговый параметр после пробела и удаления в правилах 8', () => {
     const example = trace('spa-api-form').find((event) => event.type === 'input')!;
     const element = example.data.element!;
@@ -96,6 +104,22 @@ describe('Детерминированный бандл', () => {
       outcomes: [{ step: input.id, responses: [{ event: request.id }], confirmations: [confirmed.id] }] });
   });
 
+  it('сохраняет одноклавишную команду вне ввода с правилами 9', () => {
+    const action = trace('spa-api-form').find((event) => event.type === 'click')!;
+    const key: TraceEvent = { ...action, id: nextId(), type: 'key', data: {
+      element: action.data.element!, key: 'n', code: 'KeyN', target_editable: false,
+    } };
+    const legacy = derive([key], 8);
+    expect(JSON.parse(legacy.files['steps.json']!).steps).toHaveLength(0);
+    const current = derive([key], 9);
+    expect(JSON.parse(current.files['steps.json']!)).toMatchObject({
+      steps: [{ id: key.id, operation: 'key' }], evidence: [{ data: { key: 'n', code: 'KeyN' } }],
+    });
+    expect(current.files['recipe.md']).toContain('Нажмите клавишу «n»');
+    const editable = derive([{ ...key, data: { ...key.data, target_editable: true } }], 9);
+    expect(JSON.parse(editable.files['steps.json']!)).toMatchObject({ steps: [], evidence: [{ data: { key: '[character]', code: '' } }] });
+  });
+
   it('сохраняет неизвестные поля v1 при смене версии правил', () => {
     const log = trace('clipboard-tabs');
     const click = log.find((item) => item.type === 'click')!;
@@ -151,9 +175,10 @@ describe('Детерминированный бандл', () => {
     const net = recorded.find((event) => event.type === 'net')!;
     recorded.push({ ...net, id: nextId() });
     const log = recorded.map((event, seq) => ({ ...event, seq }));
+    const navigationAndClicks = log.filter((event) => ['click', 'navigate'].includes(event.type));
     expect(fileJson(log, 'steps.json')).toMatchObject({ steps: expect.arrayContaining([
       expect.objectContaining({ operation: 'input', observations: [input.id, appended.id], value: appended.id + '#/value' }),
-    ]), evidence: expect.arrayContaining(log.filter((event) => ['click', 'navigate'].includes(event.type))) });
+    ]), evidence: expect.arrayContaining(navigationAndClicks.map(({ id, type, seq, nav }) => expect.objectContaining({ id, type, seq, nav }))) });
     expect(fileJson(log, 'api.json')).toMatchObject({ requests: [{ method: 'POST', observations: expect.arrayContaining([net.id]) }] });
     expect(fileJson(trace('clipboard-tabs'), 'steps.json')).toMatchObject({ tab_links: expect.arrayContaining([
       expect.objectContaining({ relation: 'clipboard-transfer' }),

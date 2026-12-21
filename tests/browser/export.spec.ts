@@ -117,6 +117,25 @@ test('выбирает точный итоговый текст полей в po
     expect(options.fields).toContainEqual(expect.objectContaining({ field: 'Пароль', status: 'protected' }));
     const memoRef = memoOptions[0]!.ref!;
     const editorRef = options.fields.find(({ field }) => field === 'Редактор')!.ref!;
+    const worker = extension.context.serviceWorkers().find((item) => item.url().endsWith('/worker.js'))!;
+    await worker.evaluate(() => {
+      const original = IDBIndex.prototype.openCursor;
+      const counts = { scans: 0 };
+      IDBIndex.prototype.openCursor = function (...args) {
+        if (this.name === 'bySessionSeq') counts.scans++;
+        return original.apply(this, args);
+      };
+      Object.assign(globalThis, { tracepackFixtureScans: counts, restoreTracepackFixtureCursor: () => { IDBIndex.prototype.openCursor = original; } });
+    });
+    try {
+      expect(await extension.control('field-preview', { session, reference: memoRef })).toBe(text);
+      expect(await extension.control('field-preview', { session, reference: editorRef })).toBe(editorText);
+      const scans = await worker.evaluate(() => (globalThis as unknown as { tracepackFixtureScans: { scans: number } }).tracepackFixtureScans.scans);
+      expect(scans).toBe(0);
+      await info.attach('field-preview-reads.json', { body: JSON.stringify({ previews: 2, fullLogScans: scans }), contentType: 'application/json' });
+    } finally {
+      await worker.evaluate(() => (globalThis as unknown as { restoreTracepackFixtureCursor(): void }).restoreTracepackFixtureCursor());
+    }
     expect(options.fields).toContainEqual(expect.objectContaining({ field: 'Черновик', status: 'protected' }));
     const events = await extension.control<TraceEvent[]>('inspect', { session });
     const privateValue = events.find((event) => event.type === 'input' && isValueRef(event.data.value)

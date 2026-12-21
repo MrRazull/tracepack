@@ -1,7 +1,7 @@
 import type { ElementAnchor, ElementFingerprint, LocatorCandidate } from '../../schema/events.js';
 import type { DomCaptureOptions } from '../protocol.js';
 import { safeUrl } from '../privacy.js';
-import { createDropBag, isContentEditableElement, safeMetadataText, utf8ByteLength, type DropBag } from './shared.js';
+import { createDropBag, nativeFieldLabels, publicElementText, referencedLabelText, safeMetadataText, utf8ByteLength, type DropBag } from './shared.js';
 
 const FINGERPRINT_ATTRIBUTES = ['id', 'name', 'type', 'role', 'aria-label', 'placeholder', 'title', 'data-testid',
   'data-state', 'aria-expanded', 'aria-pressed', 'aria-selected', 'aria-checked', 'disabled', 'required'];
@@ -85,34 +85,6 @@ export function sha1Fingerprint(value: string): `sha1:${string}` {
   return `sha1:${hex}`;
 }
 
-function hasPrivateText(element: Element): boolean {
-  return ['input', 'textarea', 'select', 'option', 'script', 'style', 'noscript'].includes(element.tagName.toLowerCase())
-    || isContentEditableElement(element);
-}
-
-function textContentBounded(element: Element, dropped: DropBag): string | null {
-  if (hasPrivateText(element)) return null;
-  const parts: string[] = [];
-  let nodes = 0;
-  let chars = 0;
-  const visit = (node: Node, depth: number): void => {
-    if (nodes >= 32 || chars >= 240 || depth > 3) return;
-    nodes += 1;
-    if (node.nodeType === Node.TEXT_NODE) {
-      const text = node.nodeValue ?? '';
-      const remaining = 240 - chars;
-      const part = text.slice(0, remaining);
-      if (part) parts.push(part);
-      chars += part.length;
-      return;
-    }
-    if (!(node instanceof Element) || hasPrivateText(node)) return;
-    for (let index = 0; index < Math.min(node.childNodes.length, 12); index += 1) visit(node.childNodes[index]!, depth + 1);
-  };
-  for (let index = 0; index < Math.min(element.childNodes.length, 12); index += 1) visit(element.childNodes[index]!, 0);
-  return safeMetadataText(parts.join(' '), 120, dropped);
-}
-
 function implicitRole(element: Element): string | null {
   const explicit = safeMetadataText(element.getAttribute('role'), 48);
   if (explicit) return explicit;
@@ -136,13 +108,12 @@ function implicitRole(element: Element): string | null {
 }
 
 function accessibleName(element: Element, text: string | null, dropped: DropBag): string | null {
+  const referenced = referencedLabelText(element, dropped);
+  if (referenced) return referenced;
   const aria = element.getAttribute('aria-label');
   if (aria) return safeMetadataText(aria, 120, dropped);
-  const control = element as Element & { labels?: NodeListOf<HTMLLabelElement> | null };
-  if (control.labels && control.labels.length > 0) {
-    const labels = Array.from(control.labels).slice(0, 3).map((label) => textContentBounded(label, dropped)).filter((part): part is string => Boolean(part));
-    if (labels.length > 0) return safeMetadataText(labels.join(' '), 120, dropped);
-  }
+  const labels = nativeFieldLabels(element, dropped);
+  if (labels.length > 0) return safeMetadataText(labels.join(' '), 120, dropped);
   const title = element.getAttribute('title');
   if (title) return safeMetadataText(title, 120, dropped);
   return text;
@@ -285,7 +256,7 @@ export function createElementFingerprint(
 ): ElementFingerprint {
   const tag = safeMetadataText(element.tagName.toLowerCase(), 48, dropped) ?? 'element';
   const role = implicitRole(element);
-  const text = textContentBounded(element, dropped);
+  const text = publicElementText(element, dropped);
   const name = accessibleName(element, text, dropped);
   const attrs = collectAttributes(element, dropped);
   const path = pathOf(element);
@@ -297,7 +268,7 @@ export function createElementFingerprint(
     dropped.add('capture.frame-chain');
   }
   const rect = readRect(element, dropped);
-  const previous = element.previousElementSibling ? textContentBounded(element.previousElementSibling, dropped) : null;
+  const previous = element.previousElementSibling ? publicElementText(element.previousElementSibling, dropped) : null;
   const label = name;
   let secondary = false;
   try {
@@ -320,6 +291,7 @@ export function createElementFingerprint(
     rect,
     neighbors: { label, prev_text: previous },
     candidates,
+    editable_text_excluded: true,
   };
   const identity = JSON.stringify({ tag, role, name, attrs, path, anchors, shadow });
   return { ...fingerprint, fp: sha1Fingerprint(identity) };
@@ -348,7 +320,7 @@ export function fingerprintReader(doc: Document, options: DomCaptureOptions): {
   const observer = new MutationObserver(reset);
   // Поля отпечатка и состояния, включая связь label[for]. Геометрия читается при каждом действии.
   observer.observe(doc, { subtree: true, childList: true, characterData: true, attributes: true,
-    attributeFilter: [...FINGERPRINT_ATTRIBUTES, 'contenteditable', 'for', 'href', 'multiple', 'aria-live', 'aria-busy', 'class', 'hidden', 'open'] });
+    attributeFilter: [...FINGERPRINT_ATTRIBUTES, 'contenteditable', 'for', 'href', 'multiple', 'aria-labelledby', 'aria-live', 'aria-busy', 'class', 'hidden', 'open'] });
   const revision = (): number => {
     if (observer.takeRecords().length) reset();
     return generation;

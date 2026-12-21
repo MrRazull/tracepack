@@ -16,6 +16,14 @@
       <p id="connection-note" role="alert"></p>
       <button id="reconnect" type="button">Проверить ещё раз</button>
     </section>
+    <section id="receipt" aria-labelledby="receipt-title" hidden>
+      <h2 id="receipt-title">Последняя выгрузка</h2>
+      <p id="download-scope" class="hint"></p>
+      <p id="message" role="status"></p>
+      <p id="download-name" class="hint"></p>
+      <button id="show-download" class="more" hidden>Показать в папке</button>
+      <button id="refresh-download" class="more" hidden>Проверить загрузку</button>
+    </section>
     <details id="new-entry" class="panel" open>
       <summary id="new-toggle" hidden>Новая запись</summary>
       <form id="start-form" class="stack">
@@ -87,12 +95,6 @@
         <div class="buttons" id="export-actions">
           <button id="export" class="primary" disabled><span class="download-icon" aria-hidden="true"></span>Скачать ZIP</button>
           <button id="retry" disabled>Повторить попытку</button>
-        </div>
-        <div id="receipt" hidden>
-          <p id="message" role="status"></p>
-          <p id="download-name" class="hint"></p>
-          <button id="show-download" class="more" hidden>Показать в папке</button>
-          <button id="refresh-download" class="more" hidden>Проверить загрузку</button>
         </div>
         <details id="private">
           <summary>Текст полей и исходные значения</summary>

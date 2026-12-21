@@ -4,6 +4,30 @@ import { startFixtureServer } from '../fixtures/browser/server.js';
 import { isValueRef } from '../../src/schema/events.js';
 import type { TraceEvent } from '../../src/schema/events.js';
 
+test('захват различает клавишную команду и символы в поле ввода', async ({}, info) => {
+  const site = await startFixtureServer();
+  const extension = await loadTracepack(info);
+  try {
+    const url = site.baseURL + '/fixture-shortcut.html';
+    const page = await extension.context.newPage();
+    await page.route(url, (route) => route.fulfill({ contentType: 'text/html; charset=utf-8', body: `<!doctype html>
+      <button onclick="this.textContent='Готово'">Команда</button>
+      <textarea aria-label="Заметка"></textarea><div role="textbox" tabindex="0" aria-label="Свободный ввод"></div>` }));
+    await page.goto(url);
+    const { session } = await extension.control<{ session: string }>('start', { tabId: await extension.tabId(url) });
+    await page.getByRole('button').press('n');
+    await page.getByRole('textbox', { name: 'Заметка' }).pressSequentially('n');
+    await page.getByRole('textbox', { name: 'Свободный ввод' }).press('n');
+    await extension.control('stop');
+    const events = await extension.control<TraceEvent[]>('inspect', { session });
+    expect(events.filter(({ type }) => type === 'key').map(({ data }) => data)).toMatchObject([
+      { key: 'n', code: 'KeyN', target_editable: false },
+      { key: '[character]', code: '', target_editable: true, printable: true },
+      { key: '[character]', code: '', target_editable: true, printable: true },
+    ]);
+  } finally { await extension.context.close(); await site.close(); }
+});
+
 test('запись между вкладками, переход SPA, API и подтверждение изменения', async ({}, info) => {
   test.setTimeout(60_000);
   const site = await startFixtureServer();

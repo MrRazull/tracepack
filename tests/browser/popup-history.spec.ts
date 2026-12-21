@@ -2,6 +2,37 @@ import { expect, test } from '@playwright/test';
 import type { Page } from '@playwright/test';
 import { loadTracepack } from '../fixtures/browser/extension.js';
 import { startFixtureServer } from '../fixtures/browser/server.js';
+import type { EventDraft } from '../../src/schema/events.js';
+
+test('popup показывает отдельные причины неполноты для старой и поздней версии', async ({}, info) => {
+  const extension = await loadTracepack(info);
+  const popup = extension.page;
+  try {
+    await popup.evaluate(async () => {
+      const { openTracepackCore, uuidv7 } = await import(chrome.runtime.getURL('core.js')) as typeof import('../../src/core/index.js');
+      const core = await openTracepackCore();
+      try {
+        const base = { v: 1, session: uuidv7(), process: uuidv7(), take: 1, tab: 1, window: 1,
+          frame: 'f0', nav: uuidv7(), surface: 'browser', ts: Date.now(), dropped: null };
+        const loss = (kind: string): EventDraft => {
+          const dropped = { count: 1, kind };
+          return { ...base, id: uuidv7(), type: 'dropped', data: dropped, dropped };
+        };
+        const events: EventDraft[] = [{ ...base, id: uuidv7(), type: 'session.start', data: { goal: 'Диагностика' } },
+          loss('capture.source.unavailable'), ...Array.from({ length: 18 }, () => loss('metadata.truncated')),
+          { ...base, id: uuidv7(), type: 'session.stop', data: { sealed: true, incomplete: true } },
+          loss('delivery.flush.unconfirmed'), { ...base, id: uuidv7(), type: 'session.recovered', data: { incomplete: true } }];
+        await core.log.append(events.map((event) => ({ event })));
+      } finally { core.close(); }
+    });
+    await popup.goto(new URL('popup.html', popup.url()).href);
+    const status = popup.locator('#stop-detail');
+    await expect(status).toContainText('Часть вкладок не подключилась.');
+    await expect(status).toContainText('Часть вкладок не подтвердила передачу событий.');
+    await popup.locator('#revision').selectOption('21');
+    await expect(status).toHaveText('Часть вкладок не подключилась.');
+  } finally { await extension.context.close(); }
+});
 
 async function seedHistory(page: Page, count: number) {
   return page.evaluate(async (total) => {

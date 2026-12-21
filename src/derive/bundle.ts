@@ -5,13 +5,13 @@ import type { ExportSnapshot } from '../export/revisions.js';
 import { isElementFingerprint, isTraceEvent, isValueRef, networkTransportEffect } from '../schema/events.js';
 import type { JsonObject, JsonValue, TraceEvent, ValueRef } from '../schema/events.js';
 import { byteSize, jsonObject, stableJson } from './json.js';
-import { redactEvent } from './redact.js';
+import { redactEvent, redactHistoricalEvent } from './redact.js';
 import { repairSchema } from './repair.js';
 import { debuggerHar } from './har.js';
 import { correlatedNetworkAction, excludedNetwork, verifyOutcomes } from './outcomes.js';
 
-export const RULES_VERSION = 8;
-export type RulesVersion = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
+export const RULES_VERSION = 9;
+export type RulesVersion = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
 
 interface Step extends JsonObject {
   id: string;
@@ -71,10 +71,11 @@ export interface DownloadContext {
   disclosure?: Disclosure;
 }
 
-export function exportAudit(files: Record<string, string>, events: readonly TraceEvent[], disclosure?: Disclosure): void {
+export function exportAudit(files: Record<string, string>, events: readonly TraceEvent[], disclosure?: Disclosure,
+  rulesVersion: RulesVersion = RULES_VERSION): void {
   const audit = events.filter((event) => event.type.startsWith('export.'));
   if (disclosure) {
-    audit.push(...disclosure.receipts.map(redactEvent));
+    audit.push(...disclosure.receipts.map(rulesVersion >= 9 ? redactEvent : redactHistoricalEvent));
     files['disclosure.json'] = disclosure.file;
   }
   if (audit.length) files['export.log'] = audit.map((event) => stableJson({ event: event.id, ts: event.ts, type: event.type, data: event.data })).join('\n') + '\n';
@@ -92,10 +93,10 @@ function compareAttempt(a: TraceEvent, b: TraceEvent): number {
   return a.take - b.take || (a.session < b.session ? -1 : a.session > b.session ? 1 : 0);
 }
 
-function ordered(input: readonly TraceEvent[]): TraceEvent[] {
+function ordered(input: readonly TraceEvent[], rulesVersion: RulesVersion = RULES_VERSION): TraceEvent[] {
   const events = input.map((event) => {
     if (!isTraceEvent(event)) throw new TypeError('Лог содержит неверный конверт события.');
-    return redactEvent(event);
+    return rulesVersion >= 9 ? redactEvent(event) : redactHistoricalEvent(event);
   });
   events.sort((a, b) => compareAttempt(a, b) || a.seq - b.seq);
   if (new Set(events.map((event) => event.id)).size !== events.length) throw new Error('Лог содержит повторный ID.');
@@ -441,10 +442,10 @@ function recipe(steps: readonly Step[], byId: ReadonlyMap<string, TraceEvent>, s
 }
 
 export function derive(log: readonly TraceEvent[], rulesVersion: RulesVersion = RULES_VERSION, context?: DownloadContext): TraceBundle {
-  if (![1, 2, 3, 4, 5, 6, 7, 8].includes(rulesVersion)) {
+  if (![1, 2, 3, 4, 5, 6, 7, 8, 9].includes(rulesVersion)) {
     throw new RangeError('Неизвестная версия правил Tracepack.');
   }
-  const allEvents = ordered(log);
+  const allEvents = ordered(log, rulesVersion);
   const events = allEvents.filter((event) => !['scroll', 'mousemove', 'pointermove'].includes(event.type));
   const byId = new Map(events.map((event) => [event.id, event]));
   const confirms = collectConfirmations(events);
@@ -510,7 +511,7 @@ export function derive(log: readonly TraceEvent[], rulesVersion: RulesVersion = 
     'verify.json': stableJson({ checks, ...verification }),
     'repair.schema.json': stableJson(repairSchema),
   };
-  exportAudit(files, events, context?.disclosure);
+  exportAudit(files, events, context?.disclosure, rulesVersion);
   const limit = CAPTURE_LIMITS.bundleBytesPer100Steps * Math.max(1, Math.ceil(steps.length / 100));
   const size = Object.values(files).reduce((sum, file) => sum + byteSize(file), 0);
   if (rulesVersion < 5) {

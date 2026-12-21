@@ -1,5 +1,5 @@
 import { uuidv7 } from '../../core/ids.js';
-import { isPasswordField, REDACTED, type ValueContext } from '../../core/privacy.js';
+import { isPasswordField, isPersonalFieldLabel, REDACTED, type ValueContext } from '../../core/privacy.js';
 import { safeText } from '../privacy.js';
 import type { EventOrigin } from '../../schema/events.js';
 import type { DomCaptureOptions, LocalRecord, LocalValue } from '../protocol.js';
@@ -118,6 +118,56 @@ export function isContentEditableElement(element: Element): boolean {
   return editable === true || attribute === 'true' || attribute === 'plaintext-only';
 }
 
+function hasPrivateText(element: Element): boolean {
+  return ['input', 'textarea', 'select', 'option', 'script', 'style', 'noscript'].includes(element.tagName.toLowerCase())
+    || isContentEditableElement(element);
+}
+
+export function publicElementText(element: Element, dropped?: DropBag): string | null {
+  if (hasPrivateText(element)) return null;
+  const parts: string[] = [];
+  let nodes = 0;
+  let chars = 0;
+  const visit = (node: Node, depth: number): void => {
+    if (nodes >= 32 || chars >= 240 || depth > 3) return;
+    nodes += 1;
+    if (node.nodeType === Node.TEXT_NODE) {
+      const part = (node.nodeValue ?? '').slice(0, 240 - chars);
+      if (part) parts.push(part);
+      chars += part.length;
+      return;
+    }
+    if (!(node instanceof Element) || hasPrivateText(node)) return;
+    for (let index = 0; index < Math.min(node.childNodes.length, 12); index += 1) visit(node.childNodes[index]!, depth + 1);
+  };
+  for (let index = 0; index < Math.min(element.childNodes.length, 12); index += 1) visit(element.childNodes[index]!, 0);
+  return safeMetadataText(parts.join(' '), 120, dropped);
+}
+
+export function nativeFieldLabels(element: Element, dropped?: DropBag): string[] {
+  const { labels } = element as Element & { labels?: NodeListOf<HTMLLabelElement> | null };
+  const parts: string[] = [];
+  for (let index = 0; labels && index < Math.min(labels.length, 3); index += 1) {
+    const text = publicElementText(labels[index]!, dropped);
+    if (text) parts.push(text);
+  }
+  return parts;
+}
+
+export function referencedLabelText(element: Element, dropped?: DropBag): string | null {
+  const reference = element.getAttribute('aria-labelledby');
+  if (!reference) return null;
+  const root = element.getRootNode();
+  if (!(root instanceof Document || root instanceof ShadowRoot)) return null;
+  const parts: string[] = [];
+  for (const id of reference.slice(0, 384).trim().split(/\s+/u, 3)) {
+    const label = root.getElementById(id);
+    const text = label && publicElementText(label, dropped);
+    if (text) parts.push(text);
+  }
+  return safeMetadataText(parts.join(' '), 120, dropped);
+}
+
 export interface PrivacyTarget {
   readonly password: boolean;
   readonly context: NonNullable<LocalValue['context']>;
@@ -128,16 +178,20 @@ export function privacyTarget(element: Element, cache?: WeakMap<Element, Privacy
   const name = (element.getAttribute('name') ?? element.id) || undefined;
   const inputType = input?.type.toLowerCase();
   const autocomplete = element.getAttribute('autocomplete')?.toLowerCase() || undefined;
+  const labelAttributes = [name, element.id, element.getAttribute('aria-label'), element.getAttribute('placeholder'), element.getAttribute('title')];
+  const personalField = labelAttributes.some((label) => label && isPersonalFieldLabel(label.slice(0, 120)))
+    || isPersonalFieldLabel(referencedLabelText(element) ?? '') || nativeFieldLabels(element).some(isPersonalFieldLabel);
   // Сайт может заменить тип или назначение даже между beforeinput и input.
   const saved = cache?.get(element);
   if (saved && saved.context.name === name && saved.context.inputType === inputType
-    && saved.context.autocomplete === autocomplete) return saved;
+    && saved.context.autocomplete === autocomplete && (saved.context.personalField === true) === personalField) return saved;
   const password = isPasswordField(name ?? '', inputType, autocomplete);
   const context = {
     surface: 'field' as const,
     ...(name ? { name: safeMetadataText(name, 96) ?? 'field' } : {}),
     ...(inputType ? { inputType } : {}),
     ...(autocomplete ? { autocomplete } : {}),
+    ...(personalField ? { personalField: true } : {}),
   };
   const result = { password, context };
   if (cache && context.name === name && !password && (autocomplete?.length ?? 0) <= 96) cache.set(element, result);

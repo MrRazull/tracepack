@@ -5,7 +5,8 @@ import { DATABASE_NAME, requestResult, transaction } from '../src/core/db.js';
 import { openTracepackCore, uuidv7 } from '../src/core/index.js';
 import type { TracepackCore } from '../src/core/index.js';
 import { createVault } from '../src/core/vault.js';
-import { selectedSnapshots } from '../src/extension/history.js';
+import { selectedSnapshots, snapshotsWithIssues } from '../src/extension/history.js';
+import { revisionHistory } from '../src/export/revisions.js';
 import type { EventDraft } from '../src/schema/events.js';
 
 const connections: TracepackCore[] = [];
@@ -114,6 +115,29 @@ it('обновляет историю других подключений тол
   expect(await vault.purge(session)).toBe(1);
   expect(await version()).not.toBe(recovered);
   expect((await selectedSnapshots(reader, request))[session]).toMatchObject({ through: 5, rawAvailable: false });
+});
+
+it('показывает причины неполноты, даже когда следом записаны другие пропуски', async () => {
+  const core = await open();
+  const [start, stop] = attempt();
+  const session = start.session;
+  const loss = (kind: string): EventDraft => {
+    const dropped = { count: 1, kind };
+    return { ...start, id: uuidv7(), type: 'dropped', data: dropped, dropped };
+  };
+  const sealed = { ...stop, data: { sealed: true, incomplete: true } };
+  await core.log.append([start, loss('capture.source.unavailable'), ...Array.from({ length: 18 }, () => loss('metadata.truncated')),
+    sealed, loss('delivery.flush.unconfirmed'), { ...start, id: uuidv7(), type: 'session.recovered', data: { incomplete: true } }]
+    .map((event) => ({ event })));
+  const snapshots = await selectedSnapshots(core, { channel: CONTROL_CHANNEL, op: 'snapshots', sessions: [session] });
+  expect(snapshots[session]?.issues).toEqual(['capture.source.unavailable', 'delivery.flush.unconfirmed']);
+  const [stopEvent] = await core.log.recent(session, 1, 'session.stop');
+  const revisions = await revisionHistory(core.log, stopEvent!);
+  expect(revisions.every((revision) => !Object.hasOwn(revision, 'issues'))).toBe(true);
+  expect((await snapshotsWithIssues(core.log, session, revisions)).map(({ through, issues }) => [through, issues])).toEqual([
+    [23, ['capture.source.unavailable', 'delivery.flush.unconfirmed']],
+    [21, ['capture.source.unavailable']],
+  ]);
 });
 
 it.each([1, 2])('обновляет базу v%i, не меняет журнал, checkpoint и ключ HMAC', async (version) => {

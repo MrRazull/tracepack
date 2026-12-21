@@ -128,6 +128,10 @@ async function refresh(inject = false): Promise<Coverage | null> {
 }
 
 async function flushDocument(source: CaptureDocument, session: string, period: string): Promise<'confirmed' | 'missing' | 'unconfirmed'> {
+  if (source.documentId) {
+    const document = await chrome.webNavigation.getFrame({ tabId: source.tabId, documentId: source.documentId }).catch(() => undefined);
+    if (document === null || document?.documentLifecycle === 'cached' || document?.documentLifecycle === 'pending_deletion') return 'missing';
+  }
   try {
     const target = source.documentId ? { documentId: source.documentId } : { frameId: source.frameId };
     const reply = await chrome.tabs.sendMessage(source.tabId, { channel: CAPTURE_CHANNEL, op: 'flush', session, period }, target) as
@@ -164,8 +168,8 @@ async function flushSources(recording: Recording): Promise<FlushResult> {
     if (existing) return existing;
     pending.add(key);
     const task = (async () => {
-      const outcome = await confirmedDeparture(log, session, source) ? 'confirmed' : await flushDocument(source, session, period);
-      if (outcome === 'confirmed' || await confirmedDeparture(log, session, source)) {
+      const outcome = source.settled ? 'confirmed' : await flushDocument(source, session, period);
+      if (outcome === 'confirmed' || (outcome === 'missing' && await confirmedDeparture(log, session, source))) {
         pending.delete(key);
         if (source.documentId) settled.add(source.documentId);
       } else if (outcome === 'missing' && registry.documents.has(key)) {

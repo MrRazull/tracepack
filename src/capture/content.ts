@@ -30,7 +30,8 @@ function install(): void {
   if (world[marker]) return;
   world[marker] = true;
 
-  const token = uuidv7();
+  let token = uuidv7();
+  let parked = false;
   const queue: Pending[] = [];
   let config: CaptureConfig | null = null;
   let controller = new CaptureBudget();
@@ -67,7 +68,7 @@ function install(): void {
   }
 
   const currentUrl = (): string => safeUrl(location.href) || safeUrl(document.referrer);
-  const active = (): boolean => config?.recording === true && stopped === null;
+  const active = (): boolean => !parked && config?.recording === true && stopped === null;
 
   function signalNetwork(enable: boolean): void {
     if (config?.tab === 0) return;
@@ -209,14 +210,17 @@ function install(): void {
   }
 
   function refresh(afterPending = false): Promise<boolean> {
-    if (refreshing && afterPending) return refreshing.then(() => refresh());
-    refreshing ??= (async () => {
-      const next = await sendWithDeadline<CaptureConfig>({ channel: CAPTURE_CHANNEL, op: 'scope', token });
+    if (refreshing) return afterPending ? refreshing.then(() => refresh()) : refreshing;
+    const requestToken = token;
+    const request = (async () => {
+      const next = await sendWithDeadline<CaptureConfig>({ channel: CAPTURE_CHANNEL, op: 'scope', token: requestToken });
+      if (requestToken !== token) return false;
       if (next && Array.isArray(next.frameChain) && Array.isArray(next.disabled)) { configure(next); return true; }
       if (!config || config.tab === 0) setTimeout(() => { void refresh(); }, 900);
       return false;
-    })().finally(() => { refreshing = null; });
-    return refreshing;
+    })().finally(() => { if (refreshing === request) refreshing = null; });
+    refreshing = request;
+    return request;
   }
 
   window.addEventListener(NET_RECORD, (event) => {
@@ -257,24 +261,34 @@ function install(): void {
   });
 
   window.addEventListener('pagehide', (event) => {
+    if (!event.isTrusted) return;
+    parked = true;
     stopDom?.();
     stopDom = null;
     mainSource.stop();
-    // Повтор уже отправленного куска безопасен, а прежний документ больше не получит ACK.
+    // ACK может не дойти до выгруженного или замороженного документа. Повтор безопасен.
     for (let index = 0; index < queue.length;) {
       const items = batchAt(index);
       index += items.length;
       void transmit(items);
     }
     const session = config?.session;
-    if (session && !event.persisted) {
+    if (session) {
       const pending = queue.filter((item) => item.session === session);
       const departure: SourceDeparture = { channel: CAPTURE_CHANNEL, op: 'depart', session, token, pending: pending.length,
         ids: pending.slice(0, MAX_BATCH).map((item) => item.record.id) };
       void sendWithDeadline(departure);
     }
   }, { capture: true, passive: true });
-  window.addEventListener('pageshow', () => { void refresh(); }, { passive: true });
+  window.addEventListener('pageshow', (event) => {
+    if (!event.isTrusted) return;
+    parked = false;
+    if (event.persisted) {
+      token = uuidv7();
+      refreshing = null;
+    }
+    void refresh();
+  }, { passive: true });
   if (window === window.top && allowsCapture(location.href)) {
     // Быстрый старт верхнего фрейма получает только интервал уже начатой записи.
     // Сеть и цепочка фреймов включаются после ответа воркера.

@@ -57,12 +57,14 @@ export async function rememberSource(session: string, document: CaptureDocument)
   if (!document.documentId) return;
   const registry = await sourceRegistry(session);
   const prior = registry.documents.get(document.documentId);
+  if (prior?.token && document.token && document.token < prior.token) return;
   if (prior && prior.period === document.period && (!document.token || prior.token === document.token)) return;
   if (!prior && registry.documents.size >= MAX_SOURCES) {
     const settled = [...registry.documents.values()].find((source) => source.settled);
     registry.documents.delete(settled?.documentId ?? registry.documents.keys().next().value!);
     if (!settled) registry.incomplete = true;
   }
+  // При возврате из BFCache прежний снимок очереди больше не подтверждает доставку.
   registry.documents.set(document.documentId, { ...document, ...(prior?.token && !document.token ? { token: prior.token } : {}) });
   await persist(registry);
 }
@@ -71,12 +73,12 @@ export async function rememberDeparture(session: string, documentId: string, dep
   const registry = await sourceRegistry(session);
   const source = registry.documents.get(documentId);
   if (!source || (source.token && source.token !== departure.token)) return;
+  source.token = departure.token;
   source.departure = { pending: departure.pending, ids: departure.ids };
   await persist(registry);
 }
 
 export async function confirmedDeparture(log: EventLog, session: string, source: CaptureDocument): Promise<boolean> {
-  if (source.settled) return true;
   const proof = source.departure;
   if (!proof || proof.pending !== proof.ids.length || new Set(proof.ids).size !== proof.pending) return false;
   const entries = await log.getMany(proof.ids);

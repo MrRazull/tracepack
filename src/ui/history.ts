@@ -37,7 +37,7 @@ let loadedVersion: string | undefined;
 let filter = '';
 let snapshots: Record<string, HistorySnapshot> = {};
 const pinned = new Map<string, number>();
-const versions = new Map<string, ExportSnapshot[]>();
+const versions = new Map<string, HistorySnapshot[]>();
 let referenceKey = '';
 let referenceRequest = 0;
 
@@ -160,7 +160,7 @@ export async function selectComparison(session: string): Promise<void> {
     const last = snapshots[id];
     if (!last) throw new Error('Версия записи недоступна. Откройте историю повторно.');
     if (versions.get(id)?.[0]?.through === last.through) return;
-    const entries = last.firstThrough < last.through ? await request<ExportSnapshot[]>('revisions', { session: id }) : [last];
+    const entries = last.firstThrough < last.through ? await request<HistorySnapshot[]>('revisions', { session: id }) : [last];
     versions.set(id, entries);
     if (!pinned.has(id)) pinned.set(id, last.through);
   }));
@@ -192,21 +192,19 @@ function drawVersions(session: string, select: HTMLSelectElement): string {
 
 const issueLabels: Record<string, string> = {
   'capture.source.unavailable': 'Часть вкладок не подключилась.',
-  'delivery.document.unconfirmed': 'Страница закрылась до подтверждения доставки.',
+  'delivery.document.unconfirmed': 'Страница стала недоступна до подтверждения доставки.',
   'delivery.flush.unconfirmed': 'Часть вкладок не подтвердила передачу событий.',
   'delivery.source_registry_unavailable': 'Не удалось проверить все источники событий.',
   'net.debugger.detach.unconfirmed': 'Браузер не подтвердил отключение HAR.',
 };
 
-function explain(snapshot: HistorySnapshot, selected: ExportSnapshot): string {
+function explain(selected: HistorySnapshot): string {
   const reasons = [];
   if (selected.budget) {
     reasons.push('Достигнут лимит захвата. До остановки сохранено событий · ' + selected.recorded.toLocaleString('ru-RU') + '.');
   }
   if (selected.incomplete) {
-    if (selected.through === snapshot.through) {
-      for (const kind of snapshot.issues ?? []) if (issueLabels[kind]) reasons.push(issueLabels[kind]);
-    }
+    for (const kind of selected.issues ?? []) if (issueLabels[kind]) reasons.push(issueLabels[kind]);
     if (selected.through > selected.firstThrough) reasons.push('Добавлены поздние события. Полнота записи пока не подтверждена.');
     if (!reasons.length) reasons.push('Некоторые события могли не дойти. При необходимости повторите попытку.');
   }
@@ -223,7 +221,7 @@ function drawSelection(): void {
   if (!current || !last || !selected) return;
 
   hint(byId('revision-note'), notes.filter(Boolean).join(' '));
-  hint(byId('stop-detail'), explain(last, selected));
+  hint(byId('stop-detail'), explain(selected));
   const activeVersion = selected.through > selected.firstThrough
     ? 'С поздними событиями' : 'Событий до остановки · ' + selected.recorded.toLocaleString('ru-RU');
   setText(byId('selected-info'), activeVersion + ' · ' + versionState(selected));

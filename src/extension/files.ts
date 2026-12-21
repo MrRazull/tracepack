@@ -1,10 +1,10 @@
 import { CAPTURE_LIMITS } from '../core/budget.js';
 import { uuidv7 } from '../core/ids.js';
 import type { EventLog } from '../core/log.js';
-import { classifyValue, type ValueContext } from '../core/privacy.js';
+import { classifyValue, isPersonalFieldLabel, type ValueContext } from '../core/privacy.js';
 import { MAX_VALUE_BYTES } from '../capture/dom/shared.js';
 import { allowsCapture } from '../capture/privacy.js';
-import type { ControlMessage, FieldTextChoice, FieldTextChoices } from '../capture/protocol.js';
+import type { ControlMessage, FieldTextChoice, FieldTextChoices, HistorySnapshot } from '../capture/protocol.js';
 import { deriveDownload, exportAudit, listRecordedInputs, RULES_VERSION } from '../derive/bundle.js';
 import type { Disclosure, DownloadContext, RecordedInput } from '../derive/bundle.js';
 import { byteSize, stableJson } from '../derive/json.js';
@@ -17,6 +17,7 @@ import { isElementFingerprint, isUuidV7, isValueRef } from '../schema/events.js'
 import type { JsonObject, JsonValue, TraceEvent, ValueRef } from '../schema/events.js';
 import { deliver } from './delivery.js';
 import type { ExportResult } from './delivery.js';
+import { snapshotsWithIssues } from './history.js';
 import { core, current, draft, serial } from './recording.js';
 import { lastRoute } from './routes.js';
 
@@ -60,10 +61,10 @@ export async function exportSnapshots(sessions: readonly TraceEvent[], reference
   return result;
 }
 
-export async function exportRevisions(session: string): Promise<ExportSnapshot[]> {
+export async function exportRevisions(session: string): Promise<HistorySnapshot[]> {
   const { log } = await core();
   const [stop] = await log.recent(session, 1, 'session.stop');
-  return stop ? revisionHistory(log, stop) : [];
+  return stop ? snapshotsWithIssues(log, session, await revisionHistory(log, stop)) : [];
 }
 
 function values(events: readonly TraceEvent[]): RevealTarget[] {
@@ -105,7 +106,10 @@ export async function discloseOptions(session: string, requested?: unknown): Pro
   return result;
 }
 
-async function selectedRevisions(log: EventLog, message: ControlMessage): Promise<ExportSnapshot[]> {
+async function selectedRevisions(log: EventLog, message: ControlMessage): Promise<{
+  revisions: ExportSnapshot[];
+  attempts: { primary: number; comparison?: number };
+}> {
   const sessions = message.sessions;
   if (!Array.isArray(sessions) || sessions.length < 1 || sessions.length > 2 || !sessions.every(isUuidV7)
     || new Set(sessions).size !== sessions.length) throw new Error('Выберите одну или две завершённые попытки.');
@@ -121,8 +125,11 @@ async function selectedRevisions(log: EventLog, message: ControlMessage): Promis
     return stop;
   }));
   if (new Set(stops.map((stop) => stop.process)).size !== 1) throw new Error('Попытки должны принадлежать одному процессу.');
+  const [primary, comparison] = stops;
+  const attempts = { primary: primary!.take, ...(comparison ? { comparison: comparison.take } : {}) };
   stops.sort((a, b) => a.take - b.take || (a.session < b.session ? -1 : a.session > b.session ? 1 : 0));
-  return Promise.all(stops.map((stop) => resolveRevision(log, stop, (requested as Record<string, unknown> | undefined)?.[stop.session])));
+  const revisions = await Promise.all(stops.map((stop) => resolveRevision(log, stop, (requested as Record<string, unknown> | undefined)?.[stop.session])));
+  return { revisions, attempts };
 }
 
 async function compactLog(log: EventLog, revisions: readonly ExportSnapshot[]): Promise<TraceEvent[] | null> {
@@ -144,19 +151,24 @@ function isVaultRef(value: unknown): value is string {
   return typeof value === 'string' && value.startsWith('vault:') && isUuidV7(value.slice(6));
 }
 
-function fieldContext(input: RecordedInput): ValueContext {
+const credentialFieldLabel = /(?:^|[^\p{L}\p{N}])(?:пароль|токен|секрет|код подтверждения)(?=$|[^\p{L}\p{N}])/iu;
+
+function fieldContext(input: RecordedInput): { context: ValueContext; sensitiveLabel: boolean } {
   const element = input.event.data.element;
   const attrs = isElementFingerprint(element) ? element.attrs : {};
-  return { surface: 'field', name: [attrs.name, attrs.id, attrs['aria-label'], attrs.placeholder, input.field].filter(Boolean).join(' '),
-    ...(attrs.type ? { inputType: attrs.type } : {}) };
+  const labels = [attrs.name, attrs.id, attrs['aria-label'], attrs.placeholder, attrs.title, input.field];
+  return {
+    context: { surface: 'field', name: attrs.name ?? attrs.id ?? input.field,
+      ...(attrs.type ? { inputType: attrs.type } : {}) },
+    sensitiveLabel: labels.some((name) => name && (isPersonalFieldLabel(name) || credentialFieldLabel.test(name)
+      || classifyValue('', { surface: 'field', name }).class === 'secret')),
+  };
 }
-
-const sensitiveFieldLabel = /(?:^|[^\p{L}\p{N}])(?:пароль|токен|секрет|почта|телефон|паспорт|фамилия|фио|адрес|код подтверждения)(?=$|[^\p{L}\p{N}])/iu;
 
 function inputStatus(input: RecordedInput): FieldTextChoice['status'] {
   if (input.event.data.value_truncated === true) return 'truncated';
-  const context = fieldContext(input);
-  if (input.value.class !== 'plain' || input.event.data.privacy !== undefined || sensitiveFieldLabel.test(context.name ?? '')
+  const { context, sensitiveLabel } = fieldContext(input);
+  if (input.value.class !== 'plain' || input.event.data.privacy !== undefined || sensitiveLabel
     || classifyValue('', context).class !== 'plain') return 'protected';
   if (input.value.len === 0) return 'empty';
   return isVaultRef(input.value.raw_ref) ? 'available' : 'unavailable';
@@ -175,10 +187,27 @@ async function selectedInputRevision(log: EventLog, session: string, requested: 
   return resolveRevision(log, stop, requested);
 }
 
-async function readInputs(log: EventLog, revision: ExportSnapshot): Promise<RecordedInput[]> {
-  const events = await compactLog(log, [revision]);
-  if (!events) throw new Error('Запись слишком велика для просмотра полей. Доступен экспорт журнала.');
-  return listRecordedInputs(events);
+const inputProjections = new WeakMap<EventLog, { scope: { session: string; through: number }; pending: Promise<RecordedInput[]> }>();
+
+function readInputs(log: EventLog, revision: ExportSnapshot): Promise<RecordedInput[]> {
+  const { session, through } = revision;
+  const previous = inputProjections.get(log);
+  if (previous?.scope.session === session && previous.scope.through === through) return previous.pending;
+  const scope = { session, through };
+  const discard = () => { if (inputProjections.get(log)?.scope === scope) inputProjections.delete(log); };
+  // Срез immutable. Кэшируем только метаданные одной ревизии, а vault проверяем при каждом чтении.
+  const pending = (async () => {
+    const events = await compactLog(log, [revision]);
+    if (!events) throw new Error('Запись слишком велика для просмотра полей. Доступен экспорт журнала.');
+    const inputs = listRecordedInputs(events);
+    if (byteSize(JSON.stringify(inputs)) > 512_000) discard();
+    return inputs;
+  })().catch((error: unknown) => {
+    discard();
+    throw error;
+  });
+  inputProjections.set(log, { scope, pending });
+  return pending;
 }
 
 export async function fieldTextOptions(session: string, requested: unknown): Promise<FieldTextChoices> {
@@ -207,7 +236,7 @@ async function readFieldText(input: RecordedInput): Promise<string> {
   if (input.event.data.value_truncated !== false && byteSize(raw) >= MAX_VALUE_BYTES - 3) {
     throw new Error('Старое значение могло быть усечено. Запишите это поле заново.');
   }
-  if (classifyValue(raw, fieldContext(input)).class !== 'plain') {
+  if (classifyValue(raw, fieldContext(input).context).class !== 'plain') {
     throw new Error('Текст содержит чувствительное значение.');
   }
   return raw;
@@ -280,11 +309,10 @@ async function reveal(log: EventLog, revisions: readonly ExportSnapshot[], prima
   throw new Error('Значение отсутствует в выбранных версиях попыток.');
 }
 
-async function revealFieldTexts(log: EventLog, revisions: readonly ExportSnapshot[], events: readonly TraceEvent[], primary: ExportSnapshot,
+async function revealFieldTexts(log: EventLog, revisions: readonly ExportSnapshot[], choices: readonly RecordedInput[],
   references: readonly string[]): Promise<Disclosure> {
   const selected = new Set(references);
-  const inputs = listRecordedInputs(events.filter((event) => event.session === primary.session))
-    .filter(({ value }) => value.raw_ref !== null && selected.has(value.raw_ref));
+  const inputs = choices.filter(({ value }) => value.raw_ref !== null && selected.has(value.raw_ref));
   if (inputs.length !== selected.size) throw new Error('Выберите итоговые значения полей основной попытки.');
   return serial(async () => {
     const fields = [];
@@ -323,7 +351,7 @@ async function downloadParts(log: EventLog, context: DownloadContext,
 
 export async function downloadBundle(message: ControlMessage): Promise<ExportResult> {
   const { log } = await core();
-  const revisions = await selectedRevisions(log, message);
+  const { revisions, attempts } = await selectedRevisions(log, message);
   const context: DownloadContext = { revisions };
   const primary = revisions.find(({ session }) => session === (message.sessions as string[])[0])!;
   if (message.reference !== undefined) {
@@ -337,20 +365,21 @@ export async function downloadBundle(message: ControlMessage): Promise<ExportRes
     const refs = message.fieldReferences;
     if (message.disclose !== true || !Array.isArray(refs) || !refs.length || refs.length > MAX_FIELD_TEXTS
       || !refs.every(isVaultRef) || new Set(refs).size !== refs.length) throw new Error('Требуется явное подтверждение раскрытия выбранных полей.');
-    if (!events) throw new Error('Запись слишком велика для экспорта текста полей.');
-    context.disclosure = await revealFieldTexts(log, revisions, events, primary, refs);
+    // В большой парной выгрузке цель раскрытия всё равно ограничена основной попыткой.
+    const choices = events ? listRecordedInputs(events.filter((event) => event.session === primary.session)) : await readInputs(log, primary);
+    context.disclosure = await revealFieldTexts(log, revisions, choices, refs);
   }
   const comparison = revisions.find(({ session }) => session !== primary.session);
   const disclosed = context.disclosure !== undefined;
   if (events) {
     try {
       const { archive, format } = deriveDownload(events, context);
-      return deliver(primary, comparison, disclosed, format, message.saveAs !== false, (save) => save(archive));
+      return deliver(primary, comparison, disclosed, format, message.saveAs !== false, (save) => save(archive), attempts);
     } catch (error) {
       if (!(error instanceof ZipSizeError)) throw error;
     }
   }
-  return deliver(primary, comparison, disclosed, 'parts', message.saveAs === true, (save) => downloadParts(log, context, save));
+  return deliver(primary, comparison, disclosed, 'parts', message.saveAs === true, (save) => downloadParts(log, context, save), attempts);
 }
 
 export async function screenshot(): Promise<void> {

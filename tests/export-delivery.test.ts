@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { uuidv7 } from '../src/core/ids.js';
-import { deliver, readDelivery } from '../src/extension/delivery.js';
+import { DELIVERY_KEY, deliver, readDelivery } from '../src/extension/delivery.js';
 
 const primary = { session: uuidv7(), through: 42, firstThrough: 42, recorded: 41,
   incomplete: false, legacy: false, budget: false };
@@ -76,6 +76,37 @@ it('не считает выдачу ID успешным скачиванием,
   expect(retry.delivery.name).not.toBe(result.delivery.name);
 });
 
+it('сверяет уже переданные части после переоткрытия и не подтверждает незавершённый комплект', async () => {
+  vi.useFakeTimers();
+  let firstQueued!: () => void;
+  let continueDelivery!: () => void;
+  const firstCheckpoint = new Promise<void>((resolve) => { firstQueued = resolve; });
+  const gate = new Promise<void>((resolve) => { continueDelivery = resolve; });
+  const result = deliver(primary, comparison, true, 'parts', false, async (save) => {
+    await save(payload, filenames[0]!);
+    firstQueued();
+    await gate;
+    for (const name of filenames.slice(1)) await save(payload, name);
+  }, { primary: 4, comparison: 1 });
+  try {
+    await firstCheckpoint;
+    expect(receipt[DELIVERY_KEY]).toMatchObject({
+      status: { queued: 1, queueComplete: false, total: 0, take: 4, comparison: { take: 1 } },
+      files: [{ id: 1, basename: filenames[0] }],
+    });
+
+    vi.resetModules();
+    const reopened = await import('../src/extension/delivery.js');
+    expect(await reopened.readDelivery()).toMatchObject({ state: 'pending', completed: 1, total: 0, queueComplete: false });
+    vi.advanceTimersByTime(600_000);
+    expect(await reopened.readDelivery()).toMatchObject({ state: 'unknown', completed: 1, total: 0, queueComplete: false });
+  } finally {
+    continueDelivery();
+    await result;
+  }
+  expect((await result).delivery).toMatchObject({ state: 'complete', completed: 3, total: 3, queueComplete: true });
+});
+
 it('сверяет фактические имена частей и описи, включая Windows и разные корни папок', async () => {
   search.mockImplementationOnce(async ({ id }) => {
     files.get(1)!.filename = files.get(1)!.filename.replaceAll('/', '\\');
@@ -124,10 +155,13 @@ it('не удерживает ответ воркера при зависшей 
 
 it('при отказе запуска следующей части сообщает о подтверждённых файлах и не отдаёт URL', async () => {
   download.mockImplementationOnce(async ({ filename, url }) => {
-    files.set(1, { id: 1, filename: 'C:/private/' + filename, url, state: 'complete' });
+    files.set(1, { id: 1, filename: 'C:/private/' + filename, url, state: 'in_progress' });
     return 1;
   }).mockRejectedValueOnce(new Error('data:application/zip;base64,private'));
   await expect(parts()).rejects.toThrow('В браузер передано частей · 1');
+  expect(receipt[DELIVERY_KEY]).toMatchObject({ status: { queued: 1, queueComplete: false }, files: [{ id: 1, basename: filenames[0] }] });
+  expect(await readDelivery()).toMatchObject({ state: 'interrupted', completed: 0 });
+  files.get(1)!.state = 'complete';
   expect(await readDelivery()).toMatchObject({ state: 'interrupted', completed: 1 });
   expect(JSON.stringify(receipt)).not.toMatch(/data:|private|base64/);
 });
