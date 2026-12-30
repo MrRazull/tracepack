@@ -2,7 +2,7 @@
 
 Если у вас уже есть готовая папка `dist` с файлом `manifest.json`, начните с шага 3.
 
-1. **Скачайте ZIP.** Откройте последний релиз и в разделе **Assets** выберите ZIP с названием Tracepack и номером версии. Для скачивания войдите в GitHub под аккаунтом с доступом к репозиторию. [Последний релиз Tracepack](https://github.com/MrRazull/tracepack/releases/latest)
+1. **Скачайте ZIP.** [Tracepack-0.1.9.zip](https://github.com/MrRazull/tracepack/releases/download/v0.1.9/Tracepack-0.1.9.zip) доступен без входа в GitHub. Для другой версии откройте [последний выпуск](https://github.com/MrRazull/tracepack/releases/latest) и в разделе **Assets** выберите файл `Tracepack-…zip`. Архивы **Source code** нужно собирать отдельно.
 2. **Распакуйте ZIP.** В Windows нажмите правой кнопкой на архив и выберите «Извлечь всё». На macOS дважды нажмите на архив. Откройте распакованную папку и найдите в ней файл `manifest.json`.
 3. **Откройте страницу расширений.** Введите адрес своего браузера в адресную строку и нажмите Enter.
 

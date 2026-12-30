@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="196" viewBox="0 0 1040 196" role="img" aria-labelledby="name"><title id="name">Tracepack · CHROMIUM</title>
+<defs><pattern id="dot" width="20" height="20" patternUnits="userSpaceOnUse"><circle cx="4" cy="4" r="1.25" fill="#5de4cb" fill-opacity=".26"/></pattern><linearGradient id="wash" x1="0" x2="1"><stop stop-color="#0d2630"/><stop offset="1" stop-color="#0d2630" stop-opacity="0"/></linearGradient></defs>
+<rect x="0" y="0" width="1040" height="196" rx="19" fill="#0d2630" fill-opacity="1" stroke="none" stroke-width="1"/>
+<rect x="498" y="0" width="542" height="196" rx="19" fill="url(#dot)" fill-opacity="1" stroke="none" stroke-width="1"/>
+<rect x="498" y="0" width="170" height="196" rx="0" fill="url(#wash)" fill-opacity="1" stroke="none" stroke-width="1"/>
+<rect x="43" y="41" width="26" height="6" rx="3" fill="#5de4cb" fill-opacity="1" stroke="none" stroke-width="1"/>
+<text x="82" y="51" font-family="Segoe UI,Arial,DejaVu Sans,sans-serif" font-size="19" fill="#5de4cb" font-weight="600" letter-spacing="2.4">CHROMIUM</text>
+<text x="39" y="135" font-family="Segoe UI,Arial,DejaVu Sans,sans-serif" font-size="66" fill="#f9fbff" font-weight="700" letter-spacing="-1.7">Tracepack</text>
+<rect x="609" y="49" width="188" height="115" rx="11" fill="#0d2630" fill-opacity="1" stroke="#478580" stroke-width="2.4"/>
+<rect x="636" y="32" width="188" height="115" rx="11" fill="#0d2630" fill-opacity="1" stroke="#5de4cb" stroke-width="2.4"/>
+<circle cx="651" cy="47" r="2.7" fill="#ff876f" fill-opacity="1"/>
+<circle cx="662" cy="47" r="2.7" fill="#5de4cb" fill-opacity="1"/>
+<circle cx="673" cy="47" r="2.7" fill="#5de4cb" fill-opacity="1"/>
+<path d="M637 61h185" fill="none" stroke="#5de4cb" stroke-width="1.8" stroke-opacity="0.55" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M658 81h99" fill="none" stroke="#f9fbff" stroke-width="6" stroke-opacity="0.86" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M658 100h66" fill="none" stroke="#f9fbff" stroke-width="6" stroke-opacity="0.32" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M658 119h79" fill="none" stroke="#f9fbff" stroke-width="6" stroke-opacity="0.32" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M769 91l8 45 10-13 13 16 8-7-13-15 17-3Z" fill="#ff876f" stroke="#0d2630" stroke-width="2" stroke-opacity="1" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M838 97h29m-8-8 9 8-9 8" fill="none" stroke="#5de4cb" stroke-width="3" stroke-opacity="1" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="886" y="52" width="87" height="100" rx="10" fill="#5de4cb" fill-opacity="1" stroke="none" stroke-width="1"/>
+<rect x="891" y="42" width="45" height="24" rx="7" fill="#5de4cb" fill-opacity="1" stroke="none" stroke-width="1"/>
+<text x="907" y="133" font-family="Segoe UI,Arial,DejaVu Sans,sans-serif" font-size="22" fill="#0d2630" font-weight="700" letter-spacing="1">ZIP</text>
+<rect x="925" y="53" width="7" height="5" rx="1" fill="#0d2630" fill-opacity="1" stroke="none" stroke-width="1"/>
+<rect x="931" y="59" width="7" height="5" rx="1" fill="#0d2630" fill-opacity="1" stroke="none" stroke-width="1"/>
+<rect x="925" y="65" width="7" height="5" rx="1" fill="#0d2630" fill-opacity="1" stroke="none" stroke-width="1"/>
+<rect x="931" y="71" width="7" height="5" rx="1" fill="#0d2630" fill-opacity="1" stroke="none" stroke-width="1"/>
+<rect x="925" y="77" width="7" height="5" rx="1" fill="#0d2630" fill-opacity="1" stroke="none" stroke-width="1"/>
+<rect x="931" y="83" width="7" height="5" rx="1" fill="#0d2630" fill-opacity="1" stroke="none" stroke-width="1"/>
+<rect x="923" y="92" width="16" height="12" rx="4" fill="#0d2630" fill-opacity="1" stroke="none" stroke-width="1"/>
+</svg>
